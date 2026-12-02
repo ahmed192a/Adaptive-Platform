@@ -28,7 +28,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ap-nm"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
+
+[[package]]
 name = "ap-per"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
+
+[[package]]
+name = "ap-phm"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
+
+[[package]]
+name = "ap-tsync"
 version = "0.3.0"
 dependencies = [
  "ap-core",
