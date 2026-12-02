@@ -1,0 +1,16 @@
+[package]
+name = "ap-crypto"
+description = "Cryptography: SHA-2, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, Ed25519, X25519 and key slots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-log.workspace = true
+ap-per.workspace = true
+
+[lints]
+workspace = true
