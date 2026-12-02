@@ -1,68 +1,86 @@
-
-!Manifest_Builder.exe
-!Service_Generator.exe
-# Built Visual Studio Code Extensions
-# CMake files
-# Compiled Dynamic libraries
-# Compiled Object files
-# Compiled Static libraries
-# Eclipse files
-# Executables
-# Fortran module files
-# Local History for Visual Studio Code
-# Precompiled Headers
 # Prerequisites
-# Visual Studio Code files 
-# doc/html*
-*.a
-*.app
-*.bak
 *.d
-*.dll
-*.dylib
-*.exe
-*.gch
-*.la
-*.lai
-*.launch
-*.lib
+
+# Compiled Object files
+*.slo
 *.lo
-*.mod
 *.o
 *.obj
-*.out
+
+# Precompiled Headers
+*.gch
 *.pch
-*.slo
-*.smod
+
+# Compiled Dynamic libraries
 *.so
-*.swp
-*.tmp
-*.vsix
-*~.nib
-.buildpath                            
-.cache
-.cproject
-.history/
-.loadpath
-.metadata
-.project
-.recommenders
-.setting*
-.settings/ 
-.vscode/*
-/target
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+!Manifest_Builder.exe
+!Service_Generator.exe
+*.out
+*.app
+
+# CMake files
+CMakeLists.txt.user
 CMakeCache.txt
 CMakeFiles
-CMakeLists.txt.user
 CMakeScripts
-CTestTestfile.cmake
-Debug
 Makefile
-[Bb][Uu][Ii][Ll][Dd]
-_deps
-build
-build-ci/
 cmake_install.cmake
-compile_commands.json
 install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps
+
+# Visual Studio Code files 
+.vscode/*
+.cache
+
+
+# Local History for Visual Studio Code
+.history/
+
+# Built Visual Studio Code Extensions
+*.vsix
+
+build
+
+[Bb][Uu][Ii][Ll][Dd]
+.metadata
+.setting*
+Debug
+
+# Eclipse files
+.project
+.cproject
+*.launch
+.loadpath
+.recommenders
+*.tmp
+*.bak
+*.swp
+*~.nib
 local.properties
+.buildpath                            
+.settings/ 
+
+
+
+# doc/html*
+build-ci/
+
+# Rust
+/target
