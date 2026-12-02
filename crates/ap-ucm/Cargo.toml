@@ -1,0 +1,19 @@
+[package]
+name = "ap-ucm"
+description = "Update and configuration management: signed software packages, A/B installation, rollback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-com.workspace = true
+ap-crypto.workspace = true
+ap-log.workspace = true
+ap-per.workspace = true
+ap-sm.workspace = true
+
+[lints]
+workspace = true
