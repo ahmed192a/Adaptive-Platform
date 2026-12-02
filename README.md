@@ -14,6 +14,9 @@ functional clusters (`ara::*`), platform processes, tools, and a live web consol
 
 </div>
 
+> **Rust rewrite in progress** on branch `rust/rewrite`: a `std`-only Cargo workspace with `unsafe` forbidden. See [doc/rust-rewrite.md](doc/rust-rewrite.md) for status and what is still missing. The C++ code below remains the reference.
+
+
 ## Contents
 
 [Demo](#demo) · [Quick start](#quick-start) · [The console](#the-console) · [Architecture](#architecture) · [Cluster status](#cluster-status) ·

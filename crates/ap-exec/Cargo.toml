@@ -1,0 +1,19 @@
+[package]
+name = "ap-exec"
+description = "Execution management: manifests, function-group states and process lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-log.workspace = true
+
+[[bin]]
+name = "ap-em"
+path = "src/bin/ap-em.rs"
+
+[lints]
+workspace = true
