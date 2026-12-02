@@ -55,6 +55,14 @@ pub struct ServiceRegistry {
     services: HashMap<ServiceKey, Stored>,
 }
 
+impl std::fmt::Debug for ServiceRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceRegistry")
+            .field("services", &self.services.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ServiceRegistry {
     /// An empty registry measuring TTLs with `clock`.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
@@ -142,6 +150,20 @@ impl ServiceRegistry {
             };
             self.offer(key, offer, entry.ttl);
         }
+    }
+
+    /// All offers that have not expired, sorted by key.
+    #[must_use]
+    pub fn offers(&self) -> Vec<(ServiceKey, ServiceOffer)> {
+        let now = self.clock.now();
+        let mut v: Vec<_> = self
+            .services
+            .iter()
+            .filter(|(_, s)| s.expires_at.is_none_or(|t| t > now))
+            .map(|(k, s)| (*k, s.offer.clone()))
+            .collect();
+        v.sort_by_key(|(k, _)| *k);
+        v
     }
 
     /// Number of stored offers, including ones that expired but were not yet removed.

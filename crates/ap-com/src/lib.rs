@@ -9,10 +9,17 @@
 //! * [`message`]: the 16-byte SOME/IP header and whole messages, including TCP stream framing.
 //! * [`sd`]: SOME/IP Service Discovery entries and options.
 //! * [`registry`]: an in-memory service registry with TTL expiry.
+//! * [`transport`]: SOME/IP over TCP and Unix domain sockets: a [`ServiceServer`](transport::ServiceServer)
+//!   dispatching method calls and sending events, and a [`ServiceClient`](transport::ServiceClient).
+//! * [`service!`]: generates a typed proxy, skeleton and service trait from a service definition.
+//! * [`sd_net`]: SOME/IP-SD offers sent and received over UDP.
 
 pub mod message;
 pub mod registry;
 pub mod sd;
+pub mod sd_net;
+pub mod service;
+pub mod transport;
 pub mod wire;
 
 use std::fmt;
@@ -34,6 +41,20 @@ pub enum ComError {
     TrailingBytes,
     /// The service is not (or no longer) offered.
     ServiceNotFound,
+    /// The peer answered with an error return code.
+    Remote(message::ReturnCode),
+    /// No answer arrived in time.
+    Timeout,
+    /// The connection is closed.
+    Disconnected,
+    /// An operating-system I/O error.
+    Io(String),
+}
+
+impl From<std::io::Error> for ComError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
 }
 
 impl fmt::Display for ComError {
@@ -45,6 +66,10 @@ impl fmt::Display for ComError {
             Self::InvalidUtf8 => f.write_str("text is not valid UTF-8"),
             Self::TrailingBytes => f.write_str("unexpected bytes after the item"),
             Self::ServiceNotFound => f.write_str("service not found"),
+            Self::Remote(code) => write!(f, "peer returned {code:?}"),
+            Self::Timeout => f.write_str("timed out"),
+            Self::Disconnected => f.write_str("connection closed"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }
 }
@@ -61,6 +86,10 @@ impl AutosarError for ComError {
             Self::InvalidUtf8 => 4,
             Self::TrailingBytes => 5,
             Self::ServiceNotFound => 6,
+            Self::Remote(_) => 7,
+            Self::Timeout => 8,
+            Self::Disconnected => 9,
+            Self::Io(_) => 10,
         }
     }
 }

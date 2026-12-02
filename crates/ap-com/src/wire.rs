@@ -220,6 +220,50 @@ impl_int! {
     u64 => u64, u64;
 }
 
+macro_rules! impl_signed {
+    ($($t:ty => $u:ty),* $(,)?) => {$(
+        impl Serialize for $t {
+            fn serialize(&self, w: &mut Writer) -> Result<(), ComError> {
+                <$u>::from_be_bytes(self.to_be_bytes()).serialize(w)
+            }
+        }
+        impl Deserialize for $t {
+            fn deserialize(r: &mut Reader<'_>) -> Result<Self, ComError> {
+                <$u>::deserialize(r).map(|v| <$t>::from_be_bytes(v.to_be_bytes()))
+            }
+        }
+    )*};
+}
+
+impl_signed! { i8 => u8, i16 => u16, i32 => u32, i64 => u64 }
+
+macro_rules! impl_tuple {
+    ($($name:ident),*) => {
+        impl<$($name: Serialize),*> Serialize for ($($name,)*) {
+            #[allow(non_snake_case, unused_variables)]
+            fn serialize(&self, w: &mut Writer) -> Result<(), ComError> {
+                let ($($name,)*) = self;
+                $($name.serialize(w)?;)*
+                Ok(())
+            }
+        }
+        impl<$($name: Deserialize),*> Deserialize for ($($name,)*) {
+            #[allow(unused_variables)]
+            fn deserialize(r: &mut Reader<'_>) -> Result<Self, ComError> {
+                Ok(($($name::deserialize(r)?,)*))
+            }
+        }
+    };
+}
+
+impl_tuple!();
+impl_tuple!(A);
+impl_tuple!(A, B);
+impl_tuple!(A, B, C);
+impl_tuple!(A, B, C, D);
+impl_tuple!(A, B, C, D, E);
+impl_tuple!(A, B, C, D, E, F);
+
 impl Serialize for bool {
     fn serialize(&self, w: &mut Writer) -> Result<(), ComError> {
         w.u8(u8::from(*self));
@@ -380,6 +424,18 @@ mod tests {
         let mut data = 1_000_000u32.to_be_bytes().to_vec();
         data.extend_from_slice(&[0, 0, 0]);
         assert_eq!(from_bytes::<Vec<u8>>(&data), Err(ComError::InvalidLength));
+    }
+
+    #[test]
+    fn tuples_and_signed_integers_roundtrip() {
+        let v = (-5i32, "x".to_owned(), (true, -1i8), vec![i64::MIN]);
+        let bytes = to_bytes(&v).unwrap();
+        assert_eq!(
+            from_bytes::<(i32, String, (bool, i8), Vec<i64>)>(&bytes).unwrap(),
+            v
+        );
+        assert_eq!(to_bytes(&()).unwrap(), Vec::<u8>::new());
+        assert_eq!(to_bytes(&(-1i16,)).unwrap(), [0xFF, 0xFF]);
     }
 
     #[test]
