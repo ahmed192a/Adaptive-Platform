@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "ap-com"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
+
+[[package]]
 name = "ap-core"
 version = "0.3.0"
 
