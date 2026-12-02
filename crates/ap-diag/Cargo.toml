@@ -1,0 +1,14 @@
+[package]
+name = "ap-diag"
+description = "Diagnostic management: transport-independent UDS (ISO 14229) server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+
+[lints]
+workspace = true

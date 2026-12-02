@@ -2,3 +2,9 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+doc-valid-idents = [
+    "SecurityAccess", "RoutineControl", "ECUReset", "TesterPresent", "DoIP", "ISO-TP", "SOME/IP",
+    "SOME/IP-SD", "AUTOSAR", "DiagnosticSessionControl", "ReadDataByIdentifier",
+    "WriteDataByIdentifier", "ReadDTCInformation", "ClearDiagnosticInformation", "SocketCAN",
+    "..",
+]

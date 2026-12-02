@@ -14,6 +14,13 @@ name = "ap-core"
 version = "0.3.0"
 
 [[package]]
+name = "ap-diag"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
+
+[[package]]
 name = "ap-log"
 version = "0.3.0"
 dependencies = [
