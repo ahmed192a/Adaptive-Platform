@@ -57,6 +57,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ap-ota"
+version = "0.3.0"
+dependencies = [
+ "ap-com",
+ "ap-core",
+ "ap-crypto",
+ "ap-http",
+ "ap-log",
+ "ap-ucm",
+]
+
+[[package]]
 name = "ap-per"
 version = "0.3.0"
 dependencies = [

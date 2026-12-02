@@ -1,0 +1,19 @@
+[package]
+name = "ap-ota"
+description = "Over-the-air updates: package index, resumable download, installation through UCM, update server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-com.workspace = true
+ap-crypto.workspace = true
+ap-http.workspace = true
+ap-log.workspace = true
+ap-ucm.workspace = true
+
+[lints]
+workspace = true
