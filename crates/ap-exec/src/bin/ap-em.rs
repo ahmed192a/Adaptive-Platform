@@ -43,6 +43,7 @@ fn parse_args() -> Result<Args, String> {
         root: PathBuf::from("."),
         manifests: None,
         control: None,
+        dlt: None,
         autostart: false,
     };
     let mut it = std::env::args().skip(1);
