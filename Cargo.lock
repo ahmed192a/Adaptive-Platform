@@ -39,6 +39,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ap-demos"
+version = "0.3.0"
+dependencies = [
+ "ap-com",
+ "ap-core",
+ "ap-crypto",
+ "ap-log",
+ "ap-nm",
+ "ap-per",
+ "ap-phm",
+ "ap-tsync",
+]
+
+[[package]]
 name = "ap-diag"
 version = "0.3.0"
 dependencies = [
@@ -106,6 +120,19 @@ dependencies = [
  "ap-core",
  "ap-exec",
  "ap-log",
+]
+
+[[package]]
+name = "ap-tools"
+version = "0.3.0"
+dependencies = [
+ "ap-com",
+ "ap-core",
+ "ap-crypto",
+ "ap-diag",
+ "ap-exec",
+ "ap-per",
+ "ap-ucm",
 ]
 
 [[package]]

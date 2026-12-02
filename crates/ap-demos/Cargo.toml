@@ -1,0 +1,22 @@
+[package]
+name = "ap-demos"
+description = "Demonstration applications for the Rust Adaptive Platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ap-core.workspace = true
+ap-com.workspace = true
+ap-crypto.workspace = true
+ap-log.workspace = true
+ap-nm.workspace = true
+ap-per.workspace = true
+ap-phm.workspace = true
+ap-tsync.workspace = true
+
+[lints]
+workspace = true

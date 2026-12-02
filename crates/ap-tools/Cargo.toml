@@ -1,0 +1,20 @@
+[package]
+name = "ap-tools"
+description = "apctl: command-line tool for manifests, packages, keys, persistency, EM, UCM, diagnostics and SD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-com.workspace = true
+ap-crypto.workspace = true
+ap-diag.workspace = true
+ap-exec.workspace = true
+ap-per.workspace = true
+ap-ucm.workspace = true
+
+[lints]
+workspace = true

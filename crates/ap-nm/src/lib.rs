@@ -5,6 +5,8 @@
 //! received PDUs and send what it returns from [`NetworkManager::poll`], so it runs identically
 //! against a UDP socket, SocketCAN or a simulation.
 //!
+//! [`udp::UdpBus`] is a UDP bus driver for running nodes as separate processes.
+//!
 //! State chart:
 //!
 //! ```text
@@ -15,6 +17,8 @@
 //! PrepareBusSleep ◄── nm timeout ───┴──────► NormalOperation ◄─────┘ (release → ReadySleep)
 //!    └─ request / PDU rx ─► RepeatMessage
 //! ```
+
+pub mod udp;
 
 use std::fmt;
 use std::sync::Arc;
