@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ap-core", "crates/ap-log", "crates/ap-per", "crates/ap-com", "crates/ap-diag", "crates/ap-phm", "crates/ap-nm", "crates/ap-tsync", "crates/ap-exec", "crates/ap-crypto", "crates/ap-sm", "crates/ap-http", "crates/ap-ucm", "crates/ap-ota"]
+members = ["crates/ap-core", "crates/ap-log", "crates/ap-per", "crates/ap-com", "crates/ap-diag", "crates/ap-phm", "crates/ap-nm", "crates/ap-tsync", "crates/ap-exec", "crates/ap-crypto", "crates/ap-sm", "crates/ap-http", "crates/ap-ucm", "crates/ap-ota", "crates/ap-dashboard"]
 
 [workspace.package]
 version = "0.3.0"

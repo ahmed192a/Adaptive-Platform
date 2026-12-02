@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive Platform console</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d232b; --muted:#6b7480; --line:#e3e6ea; --ok:#1f8a4c; --warn:#b26b00; --bad:#c62828; --accent:#2457c5; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12161b; --card:#1b2128; --ink:#e7ebf0; --muted:#98a2ad; --line:#2b333c; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:baseline; }
+  header h1 { font-size:18px; margin:0; } header span { color:var(--muted); }
+  main { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:16px; padding:16px 24px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  section.wide { grid-column:1 / -1; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 10px; }
+  table { width:100%; border-collapse:collapse; } td { padding:3px 0; border-bottom:1px solid var(--line); vertical-align:top; }
+  td:last-child { text-align:right; font-family:ui-monospace, monospace; word-break:break-all; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; font-weight:600; }
+  .ok { background:#e3f4ea; color:var(--ok); } .failed { background:#fff1dc; color:var(--warn); } .expired, .bad { background:#fde7e7; color:var(--bad); } .empty { background:var(--line); color:var(--muted); }
+  button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  input { font:inherit; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); width:100%; }
+  .row { display:flex; gap:8px; margin-top:8px; } .row input { flex:1; }
+  pre { margin:0; max-height:260px; overflow:auto; font:12px/1.5 ui-monospace, monospace; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<header><h1>Adaptive Platform</h1><span>Rust console · live</span></header>
+<main>
+  <section><h2>Health management</h2><table id="phm"></table>
+    <div class="row"><button onclick="act('/api/phm/stop')">Stop heartbeat</button><button onclick="act('/api/phm/start')">Restart</button></div></section>
+  <section><h2>Diagnostics (UDS)</h2>
+    <div class="row"><input id="uds" value="22F190" aria-label="UDS request in hex"><button onclick="uds()">Send</button></div>
+    <p class="muted" id="udsout">Response appears here.</p><table id="dtcs"></table></section>
+  <section><h2>Network management</h2><table id="nm"></table></section>
+  <section><h2>Time synchronization</h2><table id="ts"></table></section>
+  <section><h2>Persistency</h2><table id="per"></table>
+    <div class="row"><input id="pk" placeholder="key"><input id="pv" placeholder="value"><button onclick="per()">Store</button></div></section>
+  <section><h2>Key slots</h2><table id="keys"></table></section>
+  <section><h2>Execution management</h2><div id="em" class="muted">Not connected (start with --em-control).</div></section>
+  <section class="wide"><h2>Live log</h2><pre id="log"></pre></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const rows = (el, list) => { $(el).innerHTML = list.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join(''); };
+const pill = s => `<span class="pill ${esc(s)}">${esc(s)}</span>`;
+async function act(path, body) {
+  const r = await fetch(path, { method: 'POST', body: body || '' });
+  const j = await r.json(); refresh(); return j.ok ?? ('error: ' + j.error);
+}
+async function uds() { $('udsout').textContent = await act('/api/diag', $('uds').value); }
+async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').value)}&value=${encodeURIComponent($('pv').value)}`); }
+async function refresh() {
+  const s = await (await fetch('/api/status')).json();
+  rows('phm', [['Global status', pill(s.phm.global)], ['Heartbeat supervision', pill(s.phm.heartbeat)], ['Reporting', s.phm.reporting ? 'yes' : 'no']]);
+  rows('dtcs', s.diag.dtcs.map(d => [`DTC ${esc(d.code)}`, `status ${esc(d.status)}`]));
+  $('nm').innerHTML = s.nm.map((st, i) => `<tr><td>Node ${i + 1}</td><td>${esc(st)} <button onclick="act('/api/nm/request?node=${i + 1}')">request</button> <button onclick="act('/api/nm/release?node=${i + 1}')">release</button></td></tr>`).join('');
+  const t = s.tsync.time ? new Date(s.tsync.time * 1000).toISOString() : '—';
+  rows('ts', [['Global time', t], ['Synchronized', s.tsync.synchronized], ['Timeout', s.tsync.timeout], ['Time leap', s.tsync.leap], ['Rate deviation', s.tsync.rate_ppm.toFixed(1) + ' ppm']]);
+  rows('per', s.per.map(e => [esc(e.key), esc(e.value)]));
+  $('keys').innerHTML = s.keys.map(k => `<tr><td>${esc(k.slot)} ${pill(k.state === 'loaded' ? 'ok' : k.state === 'corrupted' ? 'bad' : 'empty')} <button onclick="act('/api/keys/generate?slot=${esc(k.slot)}')">generate</button></td><td>${esc(k.public.slice(0, 12))}${k.public ? '…' : ''}</td></tr>`).join('');
+  if (s.em) {
+    $('em').innerHTML = '<table>' + Object.entries(s.em.groups).map(([g, m]) => `<tr><td>${esc(g)}</td><td>${esc(m)} <button onclick="act('/api/em?fg=${esc(g)}&mode=on')">on</button> <button onclick="act('/api/em?fg=${esc(g)}&mode=off')">off</button></td></tr>`).join('') + `</table><p class="muted">Running: ${esc(s.em.running.join(', ') || 'none')}</p>`;
+  }
+}
+const ev = new EventSource('/api/log');
+ev.onmessage = e => { const l = $('log'); l.textContent += e.data + '\n'; l.scrollTop = l.scrollHeight; };
+refresh(); setInterval(refresh, 1000);
+</script>
+</body>
+</html>
