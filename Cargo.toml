@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ap-core", "crates/ap-log", "crates/ap-per", "crates/ap-com", "crates/ap-diag", "crates/ap-phm", "crates/ap-nm", "crates/ap-tsync", "crates/ap-exec", "crates/ap-crypto"]
+members = ["crates/ap-core", "crates/ap-log", "crates/ap-per", "crates/ap-com", "crates/ap-diag", "crates/ap-phm", "crates/ap-nm", "crates/ap-tsync", "crates/ap-exec", "crates/ap-crypto", "crates/ap-sm"]
 
 [workspace.package]
 version = "0.3.0"
@@ -22,6 +22,7 @@ ap-nm = { path = "crates/ap-nm" }
 ap-tsync = { path = "crates/ap-tsync" }
 ap-exec = { path = "crates/ap-exec" }
 ap-crypto = { path = "crates/ap-crypto" }
+ap-sm = { path = "crates/ap-sm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,11 +1,15 @@
 //! `ap-em`: the execution manager process.
 //!
-//! Reads `FunctionGroup/mode` requests, one per line, from standard input (for example from a
-//! FIFO or a pipe written by State Management) and starts or stops processes accordingly. It
-//! exits when `MachineFG` reaches `off` or when standard input is closed.
+//! Accepts function-group requests from two sources and starts or stops processes accordingly:
+//!
+//! * standard input, one `FunctionGroup/mode` per line (handy from a shell or a FIFO);
+//! * the control socket given with `--control` (see `ap_exec::control`), used by `ap-sm`.
+//!
+//! It exits when `MachineFG` returns to `off` after having been started, or when standard input
+//! closes and no control socket is configured.
 //!
 //! ```text
-//! ap-em [--root DIR] [--manifests DIR] [--autostart]
+//! ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--autostart]
 //! ```
 
 use std::io::{self, BufRead};
@@ -16,36 +20,113 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use ap_exec::control::{Command, ControlServer, Notification, Reply, Request};
 use ap_exec::{ExecutionEvent, ExecutionManager, ExecutionManifest, MachineManifest, OsLauncher};
 use ap_log::{ConsoleSink, Level, Logger};
 
 struct Args {
     root: PathBuf,
     manifests: Option<PathBuf>,
+    control: Option<PathBuf>,
     autostart: bool,
 }
+
+const USAGE: &str = "usage: ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--autostart]";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         root: PathBuf::from("."),
         manifests: None,
+        control: None,
         autostart: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
-            "--root" => args.root = it.next().ok_or("--root needs a directory")?.into(),
-            "--manifests" => {
-                args.manifests = Some(it.next().ok_or("--manifests needs a directory")?.into());
-            }
+            "--root" => args.root = value("--root")?.into(),
+            "--manifests" => args.manifests = Some(value("--manifests")?.into()),
+            "--control" => args.control = Some(value("--control")?.into()),
             "--autostart" => args.autostart = true,
-            "-h" | "--help" => {
-                return Err("usage: ap-em [--root DIR] [--manifests DIR] [--autostart]".into());
-            }
-            other => return Err(format!("unknown argument `{other}`")),
+            "-h" | "--help" => return Err(USAGE.into()),
+            other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
     Ok(args)
+}
+
+type Em = ExecutionManager<OsLauncher>;
+
+fn set_state(
+    em: &mut Em,
+    log: &Logger,
+    control: Option<&ControlServer>,
+    fg: &str,
+    mode: &str,
+) -> Reply {
+    match em.set_state(fg, mode) {
+        Ok(t) => {
+            log.info(format_args!(
+                "{fg} -> {mode}: started {:?}, stopped {:?}",
+                t.started, t.stopped
+            ));
+            for (name, why) in &t.failed {
+                log.error(format_args!("cannot start {name}: {why}"));
+            }
+            if let Some(c) = control {
+                c.broadcast(&Notification::StateChanged {
+                    function_group: fg.into(),
+                    mode: mode.into(),
+                });
+            }
+            Reply::Ok
+        }
+        Err(e) => {
+            log.warn(format_args!("rejected request {fg}/{mode}: {e}"));
+            Reply::Err(e.to_string())
+        }
+    }
+}
+
+fn handle(em: &mut Em, log: &Logger, control: Option<&ControlServer>, request: Request) -> Reply {
+    match request {
+        Request::SetState {
+            function_group,
+            mode,
+        } => set_state(em, log, control, &function_group, &mode),
+        Request::GetState { function_group } => em.state(&function_group).map_or_else(
+            || Reply::Err(format!("unknown function group `{function_group}`")),
+            |m| Reply::State(m.to_owned()),
+        ),
+        Request::Running => Reply::Running(em.running().into_iter().map(str::to_owned).collect()),
+        Request::Subscribe => Reply::Ok,
+    }
+}
+
+fn report_events(em: &mut Em, log: &Logger, control: Option<&ControlServer>) {
+    for event in em.poll() {
+        match event {
+            ExecutionEvent::ProcessExited { process } => {
+                log.info(format_args!("{process} exited on its own"));
+            }
+            ExecutionEvent::ExecutionError {
+                process,
+                function_group,
+                code,
+            } => {
+                log.error(format_args!(
+                    "{process} terminated unexpectedly (code {code:?}) in {function_group}"
+                ));
+                if let Some(c) = control {
+                    c.broadcast(&Notification::ExecutionError {
+                        process,
+                        function_group,
+                        code,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn run(args: &Args, log: &Logger) -> Result<(), String> {
@@ -71,64 +152,65 @@ fn run(args: &Args, log: &Logger) -> Result<(), String> {
     let mut em = ExecutionManager::new(machine, exec, OsLauncher::new(&args.root))
         .map_err(|e| e.to_string())?;
 
-    let apply = |em: &mut ExecutionManager<OsLauncher>, fg: &str, mode: &str| match em
-        .set_state(fg, mode)
-    {
-        Ok(t) => {
-            log.info(format_args!(
-                "{fg} -> {mode}: started {:?}, stopped {:?}",
-                t.started, t.stopped
-            ));
-            for (name, why) in t.failed {
-                log.error(format_args!("cannot start {name}: {why}"));
-            }
+    let (tx, rx) = mpsc::channel::<Command>();
+    let control = match &args.control {
+        Some(path) => {
+            let (server, commands) =
+                ControlServer::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let tx = tx.clone();
+            thread::spawn(move || commands.into_iter().try_for_each(|c| tx.send(c)));
+            log.info(format_args!("control socket at {}", path.display()));
+            Some(server)
         }
-        Err(e) => log.warn(format_args!("ignoring request {fg}/{mode}: {e}")),
+        None => None,
     };
-
-    if args.autostart {
-        apply(&mut em, "MachineFG", "Starting-up");
-        apply(&mut em, "MachineFG", "Running");
-    }
-
-    let (tx, rx) = mpsc::channel();
+    let stdin_tx = tx;
+    let stdin_log = log.clone();
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((fg, mode)) = line.split_once('/') else {
+                stdin_log.warn(format_args!("ignoring malformed request `{line}`"));
+                continue;
+            };
+            let request = Request::SetState {
+                function_group: fg.into(),
+                mode: mode.into(),
+            };
+            if stdin_tx
+                .send(Command {
+                    request,
+                    reply: None,
+                })
+                .is_err()
+            {
                 break;
             }
         }
     });
 
-    // The machine starts `off`; run until it has been brought up and is `off` again.
+    if args.autostart {
+        set_state(&mut em, log, control.as_ref(), "MachineFG", "Starting-up");
+        set_state(&mut em, log, control.as_ref(), "MachineFG", "Running");
+    }
+
     let mut was_up = !em.is_machine_off();
     while !(was_up && em.is_machine_off()) {
-        match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(line) => match line.trim().split_once('/') {
-                Some((fg, mode)) => apply(&mut em, fg, mode),
-                None if line.trim().is_empty() => {}
-                None => log.warn(format_args!("ignoring malformed request `{}`", line.trim())),
-            },
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(cmd) => {
+                let reply = handle(&mut em, log, control.as_ref(), cmd.request);
+                if let Some(r) = cmd.reply {
+                    let _ = r.send(reply);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         was_up |= !em.is_machine_off();
-        for event in em.poll() {
-            match event {
-                ExecutionEvent::ProcessExited { process } => {
-                    log.info(format_args!("{process} exited on its own"));
-                }
-                ExecutionEvent::ExecutionError {
-                    process,
-                    function_group,
-                    code,
-                } => {
-                    log.error(format_args!(
-                        "{process} terminated unexpectedly (code {code:?}) in {function_group}"
-                    ));
-                }
-            }
-        }
+        report_events(&mut em, log, control.as_ref());
     }
     let stopped = em.shutdown();
     log.info(format_args!("terminated; stopped {stopped:?}"));

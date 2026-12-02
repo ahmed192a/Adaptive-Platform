@@ -66,6 +66,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ap-sm"
+version = "0.3.0"
+dependencies = [
+ "ap-com",
+ "ap-core",
+ "ap-exec",
+ "ap-log",
+]
+
+[[package]]
 name = "ap-tsync"
 version = "0.3.0"
 dependencies = [

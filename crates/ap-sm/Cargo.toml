@@ -1,0 +1,17 @@
+[package]
+name = "ap-sm"
+description = "State management: start-up, recovery from execution errors, update sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-com.workspace = true
+ap-exec.workspace = true
+ap-log.workspace = true
+
+[lints]
+workspace = true

@@ -5,11 +5,14 @@
 //!   the C++ platform uses.
 //! * [`manager`]: the [`ExecutionManager`], which turns function-group state changes into process
 //!   starts and stops, and reports processes that die unexpectedly as execution errors.
+//! * [`control`]: the control socket through which State Management requests function-group
+//!   modes and receives execution errors.
 //! * [`os`]: the real [`ProcessLauncher`] built on `std::process`.
 //!
 //! The manager is generic over a [`ProcessLauncher`], so all start/stop logic is unit-tested with
 //! a fake launcher and no real processes.
 
+pub mod control;
 pub mod manager;
 pub mod manifest;
 pub mod os;
