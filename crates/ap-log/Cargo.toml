@@ -1,0 +1,14 @@
+[package]
+name = "ap-log"
+description = "Logging and tracing for the Adaptive Platform (console, file and in-memory sinks)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+
+[lints]
+workspace = true

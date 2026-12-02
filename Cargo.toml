@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/ap-core", "crates/ap-log", "crates/ap-per"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/ahmed192a/Adaptive-Platform"
+authors = ["ahmed192a"]
+description = "AUTOSAR Adaptive Platform for Linux, written in safe Rust"
+
+[workspace.dependencies]
+ap-core = { path = "crates/ap-core" }
+ap-log = { path = "crates/ap-log" }
+ap-per = { path = "crates/ap-per" }
+ap-com = { path = "crates/ap-com" }
+ap-diag = { path = "crates/ap-diag" }
+ap-phm = { path = "crates/ap-phm" }
+ap-nm = { path = "crates/ap-nm" }
+ap-tsync = { path = "crates/ap-tsync" }
+ap-exec = { path = "crates/ap-exec" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+# Pedantic lints that add noise without improving this code base.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
