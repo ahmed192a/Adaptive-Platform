@@ -30,8 +30,8 @@ pub trait ProcessHandle {
 pub trait ProcessLauncher {
     /// The handle type of started processes.
     type Handle: ProcessHandle;
-    /// Starts the process `name`.
-    fn launch(&mut self, name: &str) -> io::Result<Self::Handle>;
+    /// Starts the process described by `spec`.
+    fn launch(&mut self, spec: &ProcessSpec) -> io::Result<Self::Handle>;
 }
 
 /// Errors of the execution cluster.
@@ -220,7 +220,9 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
         Ok(self.reconcile())
     }
 
-    /// The function group of the first satisfied configuration, if the process should run.
+    /// The function group of the first satisfied configuration, if the process should run. A
+    /// process belongs to the most specific group it depends on: the first one other than
+    /// `MachineFG`, which every process implicitly depends on.
     fn satisfied_group(&self, spec: &ProcessSpec) -> Option<String> {
         spec.configs.iter().find_map(|config| {
             let holds = config.dependencies.iter().all(|d| {
@@ -229,9 +231,10 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
                     .is_some_and(|s| d.modes.contains(s))
             });
             if holds {
-                config
-                    .dependencies
-                    .first()
+                let deps = &config.dependencies;
+                deps.iter()
+                    .find(|d| d.function_group != "MachineFG")
+                    .or_else(|| deps.first())
                     .map(|d| d.function_group.clone())
             } else {
                 None
@@ -262,7 +265,10 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
             if self.running.contains_key(name) {
                 continue;
             }
-            match self.launcher.launch(name) {
+            let Some(spec) = self.processes.iter().find(|p| p.name == *name) else {
+                continue;
+            };
+            match self.launcher.launch(spec) {
                 Ok(handle) => {
                     self.running.insert(
                         name.clone(),
@@ -365,7 +371,8 @@ mod tests {
 
     impl ProcessLauncher for FakeLauncher {
         type Handle = FakeHandle;
-        fn launch(&mut self, name: &str) -> io::Result<FakeHandle> {
+        fn launch(&mut self, spec: &ProcessSpec) -> io::Result<FakeHandle> {
+            let name = spec.name.as_str();
             let mut w = self.0.borrow_mut();
             if w.refuse.iter().any(|n| n == name) {
                 return Err(io::Error::new(
@@ -414,7 +421,12 @@ mod tests {
         assert!(t.started.is_empty() && t.stopped.is_empty());
         let t = em.set_state("FG_1", "on").unwrap();
         assert_eq!(t.started, ["ota"]);
-        assert_eq!(em.function_group_of("ota"), Some("MachineFG"));
+        assert_eq!(
+            em.function_group_of("ota"),
+            Some("FG_1"),
+            "the most specific group"
+        );
+        assert_eq!(em.function_group_of("SD"), Some("MachineFG"));
 
         let t = em.set_state("FG_1", "off").unwrap();
         assert_eq!(t.stopped, ["ota"]);

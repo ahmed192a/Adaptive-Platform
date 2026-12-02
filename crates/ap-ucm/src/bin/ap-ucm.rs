@@ -108,8 +108,21 @@ fn main() -> ExitCode {
     let log = Logger::new("UCM", "main", Level::Info, Arc::new(ConsoleSink));
     let result = parse_args().and_then(|args| match &args.sm {
         Some(path) => {
-            let proxy = sm_service::Proxy::connect(&LocalAddr::Unix(path.clone()))
-                .map_err(|e| format!("state management at {}: {e}", path.display()))?;
+            // State management may still be starting: retry for a few seconds.
+            let addr = LocalAddr::Unix(path.clone());
+            let mut attempt = 0;
+            let proxy = loop {
+                match sm_service::Proxy::connect(&addr) {
+                    Ok(p) => break p,
+                    Err(e) if attempt >= 50 => {
+                        return Err(format!("state management at {}: {e}", path.display()));
+                    }
+                    Err(_) => {
+                        attempt += 1;
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            };
             serve(&args, SmHooks::new(proxy), &log)
         }
         None => serve(&args, NoHooks, &log),

@@ -42,7 +42,7 @@ impl radar::Service for Radar {
 
 fn emit(skeleton: &radar::Skeleton, rounds: u32) {
     for i in 0..rounds {
-        let distance = 30.0 - f64::from(i) * 3.5;
+        let distance = 30.0 - f64::from(i % 8) * 3.5;
         if let Ok(n) = skeleton.brake_event(&distance) {
             println!("sensor: obstacle at {distance:.1} m -> {n} subscriber(s)");
         }

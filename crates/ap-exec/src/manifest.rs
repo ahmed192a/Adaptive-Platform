@@ -120,6 +120,24 @@ pub struct ProcessSpec {
     pub name: String,
     /// The process runs when at least one configuration holds (logical OR).
     pub configs: Vec<StartupConfig>,
+    /// Executable to start, relative to the platform root or absolute (default:
+    /// `processes/<name>/<name>`).
+    pub executable: Option<String>,
+    /// Command-line arguments.
+    pub arguments: Vec<String>,
+}
+
+impl ProcessSpec {
+    /// A process with no start-up configurations, default executable and no arguments.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            configs: Vec::new(),
+            executable: None,
+            arguments: Vec::new(),
+        }
+    }
 }
 
 /// The processes of a machine.
@@ -160,7 +178,33 @@ impl ExecutionManifest {
                 }
                 configs.push(StartupConfig { dependencies });
             }
-            processes.push(ProcessSpec { name, configs });
+            let executable = match p.get("Executable") {
+                None => None,
+                Some(e) => Some(
+                    e.as_str()
+                        .ok_or(ManifestError::Missing("Executable"))?
+                        .to_owned(),
+                ),
+            };
+            let arguments = match p.get("Arguments") {
+                None => Vec::new(),
+                Some(a) => a
+                    .as_array()
+                    .ok_or(ManifestError::Missing("Arguments"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(str::to_owned)
+                            .ok_or(ManifestError::Missing("Arguments"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            };
+            processes.push(ProcessSpec {
+                name,
+                configs,
+                executable,
+                arguments,
+            });
         }
         Ok(Self { id, processes })
     }
@@ -233,6 +277,26 @@ pub(crate) mod tests {
         let exec = ExecutionManifest::parse(&exec).unwrap();
         exec.validate(&machine).unwrap();
         assert!(exec.processes.iter().any(|p| p.name == "UCM_SERVER"));
+    }
+
+    #[test]
+    fn executable_and_arguments_are_optional() {
+        let with = EXEC.replace(
+            r#""Process_name": "SD","#,
+            r#""Process_name": "SD", "Executable": "bin/sd", "Arguments": ["--port", "30490"],"#,
+        );
+        let e = ExecutionManifest::parse(&with).unwrap();
+        assert_eq!(e.processes[0].executable.as_deref(), Some("bin/sd"));
+        assert_eq!(e.processes[0].arguments, ["--port", "30490"]);
+        assert_eq!(e.processes[1].executable, None);
+        let bad = EXEC.replace(
+            r#""Process_name": "SD","#,
+            r#""Process_name": "SD", "Arguments": [1],"#,
+        );
+        assert_eq!(
+            ExecutionManifest::parse(&bad),
+            Err(ManifestError::Missing("Arguments"))
+        );
     }
 
     #[test]

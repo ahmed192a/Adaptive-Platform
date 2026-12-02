@@ -107,6 +107,9 @@ pub struct RecoveryPolicy {
     pub window: Duration,
     /// Action once the budget is exhausted.
     pub escalation: RecoveryAction,
+    /// Action once the budget of `MachineFG` is exhausted. Defaults to only reporting, so a
+    /// failing platform process does not power the machine off.
+    pub machine_escalation: RecoveryAction,
 }
 
 impl Default for RecoveryPolicy {
@@ -117,6 +120,7 @@ impl Default for RecoveryPolicy {
             max_recoveries: 3,
             window: Duration::from_secs(60),
             escalation: RecoveryAction::SwitchTo("off".into()),
+            machine_escalation: RecoveryAction::Ignore,
         }
     }
 }
@@ -255,7 +259,9 @@ impl<C: StateControl> StateManager<C> {
         }
         let exhausted = history.len() >= self.policy.max_recoveries as usize;
         history.push_back(now);
-        let action = if exhausted {
+        let action = if exhausted && fg == MACHINE_FG {
+            self.policy.machine_escalation.clone()
+        } else if exhausted {
             self.policy.escalation.clone()
         } else {
             self.policy
@@ -454,6 +460,31 @@ mod tests {
             sm.on_execution_error("ota", "FG_1"),
             Outcome::Recovered { .. }
         ));
+    }
+
+    #[test]
+    fn the_machine_is_not_switched_off_by_escalation() {
+        let (mut sm, em, _) = sm(RecoveryPolicy::default());
+        sm.startup().unwrap();
+        log(&em);
+        for _ in 0..3 {
+            sm.on_execution_error("SD", MACHINE_FG);
+        }
+        assert_eq!(
+            sm.on_execution_error("SD", MACHINE_FG),
+            Outcome::Escalated {
+                function_group: MACHINE_FG.into(),
+                action: RecoveryAction::Ignore
+            }
+        );
+        assert_eq!(
+            log(&em),
+            [
+                "MachineFG/Running",
+                "MachineFG/Running",
+                "MachineFG/Running"
+            ]
+        );
     }
 
     #[test]

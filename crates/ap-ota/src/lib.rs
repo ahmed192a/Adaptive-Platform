@@ -301,6 +301,14 @@ pub fn update_once(
     cache: &Path,
     timeout: Duration,
 ) -> Result<Vec<IndexEntry>, OtaError> {
+    // An earlier round may have been interrupted, for example when activation restarted this very
+    // client. Commit what was activated, clean up a rollback, drop what was never activated.
+    let ucm_err = |e: ap_com::ComError| OtaError::Ucm(e.to_string());
+    match ucm.current_status().map_err(ucm_err)?.as_str() {
+        "Activated" | "RolledBack" => ucm.finish().map_err(ucm_err)?,
+        "Ready" => ucm.cancel().map_err(ucm_err)?,
+        _ => {}
+    }
     let installed: Vec<(String, Version)> = ucm
         .get_sw_cluster_info()
         .map_err(|e| OtaError::Ucm(e.to_string()))?
