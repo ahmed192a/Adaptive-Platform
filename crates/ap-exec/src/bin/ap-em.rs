@@ -5,11 +5,13 @@
 //! * standard input, one `FunctionGroup/mode` per line (handy from a shell or a FIFO);
 //! * the control socket given with `--control` (see `ap_exec::control`), used by `ap-sm`.
 //!
+//! With `--dlt 0.0.0.0:3490` its log is also served to DLT Viewer.
+//!
 //! It exits when `MachineFG` returns to `off` after having been started, or when standard input
 //! closes and no control socket is configured.
 //!
 //! ```text
-//! ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--autostart]
+//! ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--dlt ADDR] [--autostart]
 //! ```
 
 use std::io::{self, BufRead};
@@ -22,16 +24,19 @@ use std::time::Duration;
 
 use ap_exec::control::{Command, ControlServer, Notification, Reply, Request};
 use ap_exec::{ExecutionEvent, ExecutionManager, ExecutionManifest, MachineManifest, OsLauncher};
-use ap_log::{ConsoleSink, Level, Logger};
+use ap_log::dlt::DltSink;
+use ap_log::{ConsoleSink, Level, Logger, TeeSink};
 
 struct Args {
     root: PathBuf,
     manifests: Option<PathBuf>,
     control: Option<PathBuf>,
+    dlt: Option<String>,
     autostart: bool,
 }
 
-const USAGE: &str = "usage: ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--autostart]";
+const USAGE: &str =
+    "usage: ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--dlt ADDR] [--autostart]";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -47,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
             "--root" => args.root = value("--root")?.into(),
             "--manifests" => args.manifests = Some(value("--manifests")?.into()),
             "--control" => args.control = Some(value("--control")?.into()),
+            "--dlt" => args.dlt = Some(value("--dlt")?),
             "--autostart" => args.autostart = true,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
@@ -218,13 +224,34 @@ fn run(args: &Args, log: &Logger) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let log = Logger::new("EM", "main", Level::Info, Arc::new(ConsoleSink));
+    let console = Logger::new("EM", "main", Level::Info, Arc::new(ConsoleSink));
     let args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
-            log.error(format_args!("{msg}"));
+            console.error(format_args!("{msg}"));
             return ExitCode::from(2);
         }
+    };
+    let log = match &args.dlt {
+        Some(addr) => match DltSink::listen(addr, "AP01") {
+            Ok(dlt) => {
+                console.info(format_args!(
+                    "DLT viewers can connect to {}",
+                    dlt.local_addr()
+                ));
+                Logger::new(
+                    "EM",
+                    "main",
+                    Level::Info,
+                    Arc::new(TeeSink(vec![Arc::new(ConsoleSink), Arc::new(dlt)])),
+                )
+            }
+            Err(e) => {
+                console.fatal(format_args!("cannot listen for DLT on {addr}: {e}"));
+                return ExitCode::FAILURE;
+            }
+        },
+        None => console,
     };
     match run(&args, &log) {
         Ok(()) => ExitCode::SUCCESS,

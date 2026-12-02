@@ -4,6 +4,8 @@
 //! [`Level`] and hands each [`Record`] to a [`Sink`]. Sinks are plain trait objects so tests can
 //! capture records ([`MemorySink`]) and the platform can write to the console or a file.
 //!
+//! [`dlt::DltSink`] sends records to DLT Viewer over TCP; [`TeeSink`] writes to several sinks.
+//!
 //! ```
 //! use std::sync::Arc;
 //! use ap_log::{Level, Logger, MemorySink};
@@ -14,6 +16,8 @@
 //! log.debug(format_args!("filtered out"));
 //! assert_eq!(sink.records().len(), 1);
 //! ```
+
+pub mod dlt;
 
 use std::fmt::{self, Arguments, Write as _};
 use std::fs::{File, OpenOptions};
@@ -190,6 +194,24 @@ impl Sink for MemorySink {
     }
 }
 
+/// Forwards every record to several sinks.
+#[derive(Default)]
+pub struct TeeSink(pub Vec<Arc<dyn Sink>>);
+
+impl fmt::Debug for TeeSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TeeSink({} sinks)", self.0.len())
+    }
+}
+
+impl Sink for TeeSink {
+    fn write(&self, record: &Record) {
+        for s in &self.0 {
+            s.write(record);
+        }
+    }
+}
+
 /// A logger for one application and context.
 #[derive(Clone)]
 pub struct Logger {
@@ -337,6 +359,17 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "INFO A/c: one\nERRO A/c: two\n");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tee_sink_fans_out() {
+        let (a, b) = (
+            Arc::new(MemorySink::default()),
+            Arc::new(MemorySink::default()),
+        );
+        let tee: Arc<dyn Sink> = Arc::new(TeeSink(vec![a.clone(), b.clone()]));
+        Logger::new("A", "c", Level::Info, tee).info(format_args!("x"));
+        assert_eq!((a.records().len(), b.records().len()), (1, 1));
     }
 
     #[test]
