@@ -47,7 +47,7 @@
 //! function per event. Arguments are serialized as a tuple, so any type implementing
 //! [`Serialize`](crate::wire::Serialize) and [`Deserialize`](crate::wire::Deserialize) can be used.
 
-/// Generates a typed service interface. See the [module documentation](crate::service).
+/// Generates a typed service interface. See the [module documentation](mod@crate::service).
 #[macro_export]
 macro_rules! service {
     (

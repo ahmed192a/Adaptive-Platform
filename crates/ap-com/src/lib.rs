@@ -11,7 +11,7 @@
 //! * [`registry`]: an in-memory service registry with TTL expiry.
 //! * [`transport`]: SOME/IP over TCP and Unix domain sockets: a [`ServiceServer`](transport::ServiceServer)
 //!   dispatching method calls and sending events, and a [`ServiceClient`](transport::ServiceClient).
-//! * [`service!`]: generates a typed proxy, skeleton and service trait from a service definition.
+//! * [`service!`](macro@crate::service): generates a typed proxy, skeleton and service trait from a service definition.
 //! * [`sd_net`]: SOME/IP-SD offers sent and received over UDP.
 
 pub mod message;

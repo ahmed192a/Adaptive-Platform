@@ -1,71 +1,98 @@
-# Rust rewrite
+# Rust implementation
 
-Branch `rust/rewrite` re-implements the platform as a Cargo workspace. The C++ tree is untouched and
-stays the reference until the Rust side reaches parity; nothing in `crates/` depends on it.
+Branch `rust/rewrite` implements the platform as a Cargo workspace of 17 crates (about 18 500 lines,
+200+ tests) written in safe Rust with only the standard library. The C++ tree is untouched and stays
+as the reference; nothing under `crates/` depends on it except the manifests in `App/Manifests`, which
+both implementations read.
+
+![Rust web console](img/rust-dashboard.png)
+
+## Quick start
 
 ```sh
-cargo test --workspace        # 100+ tests, doc tests included
-cargo clippy --workspace --all-targets
-cargo run --release -p ap-exec --bin ap-em -- --root . --autostart < /dev/null
+cargo test --workspace                       # every crate, plus end-to-end tests over real sockets
+cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test   # 36 UDS checks over DoIP
+scripts/rust-platform-demo.sh                # the whole platform, see below
 ```
+
+`scripts/rust-platform-demo.sh` builds everything, generates a signing key and an execution manifest,
+and starts execution management, which launches state management, UCM, the OTA client, a DoIP ECU,
+the radar service and the web console (http://127.0.0.1:8080) as separate processes. It then runs the
+scripted UDS session, calls the radar service, publishes two signed packages that the OTA client
+installs through UCM (A/B slots), lets a supervised process fail until state management gives up on
+its function group, and shuts the machine down.
+
+## Crates
+
+| C++ cluster / tool | Rust crate | What it provides |
+|---|---|---|
+| `ara::core` | `ap-core` | `AutosarError`/`ErrorCode` (domain + value), validated `InstanceSpecifier`, injectable `Clock`, strict depth-limited JSON parser and writer. `Result`, `Optional` and `Future` are native Rust. |
+| `ara::log` | `ap-log` | Logger with lazy formatting; console, file, memory and tee sinks; **DLT v1 remote sink** for DLT Viewer. |
+| `ara::per` | `ap-per` | Key-value storage (CRC-32, atomic write, `.bak` fallback, quota) and file storage (name validation, quota). |
+| `ara::com` | `ap-com` | SOME/IP header, stream framing and payload serialization; SOME/IP-SD entries and options; TTL service registry; **TCP and Unix-socket transport** with concurrent calls and events; **`service!` macro** generating typed proxies, skeletons and service traits; SD offers over UDP with reboot detection. |
+| `ara::diag` | `ap-diag` | UDS server (0x10 0x11 0x14 0x19/02 0x22 0x27 0x2E 0x31 0x3E, sessions, S3, security lock-out, DTC memory); **DoIP** server, client and vehicle identification; `ap-diag-ecu`, `ap-uds-tester`. |
+| `ara::crypto` | `ap-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, Ed25519, X25519, OS random numbers, zeroizing secrets; key slots with usage policy, persisted sealed and bound to slot name and policy. Checked against RFC vectors and random OpenSSL vectors. |
+| `ara::phm` | `ap-phm` | Alive, deadline and logical supervision; tolerance, latched expiry, recovery callback, global status. |
+| `ara::nm` | `ap-nm` | NM state machine, 8-byte PDU codec, UDP bus driver. |
+| `ara::tsync` | `ap-tsync` | Time base with slewing, stepping, leap and timeout flags, rate deviation. |
+| `ara::exec`, EM process | `ap-exec` | Machine and execution manifests (with optional `Executable` and `Arguments`), function-group state machine, process start/stop in dependency order, execution errors, **control socket** (`StateClient`); `ap-em`. |
+| `ara::sm`, SM process | `ap-sm` | Start-up, recovery policy with a restart budget and escalation, update sessions (`UpdateRequest`), SOME/IP service; `ap-sm`. |
+| `ara::ucm`, UCM process | `ap-ucm` | Ed25519-signed package format, package manager state machine (transfer, process, activate, finish, rollback, cancel), A/B slots, automatic rollback after repeated failed starts, SOME/IP service, update hooks through state management; `ap-ucm`. |
+| OTA client, Cloud server | `ap-ota` | Package index, resumable download with size and SHA-256 checks, installation through UCM; `ap-ota`, `ap-cloud`. |
+| `ap_dashboard` | `ap-dashboard` | Web console: health, diagnostics, NM, time sync, persistency, key slots, function groups, live log over server-sent events. |
+| demo apps | `ap-demos` | `radar`, `supervised-service`, `nm-bus-monitor`, `time-sync-clock`, `persist-logger`, `secure-vault`. |
+| `ap_per_tool`, Java Manifest Builder, Java Service Generator | `ap-tools`, `ap_com::service!` | `apctl`: manifests, keys, packages, persistency, EM, UCM, DoIP, SD. Services are declared in Rust with `service!` instead of generated. |
+| — | `ap-http` | Minimal HTTP/1.1 server and client (limits, ranges, event streams) for the console and the update server. |
 
 ## Principles
 
-* **No `unsafe`.** `unsafe_code = "forbid"` is set for the whole workspace.
-* **Total decoders.** Everything that parses bytes from a network, file or tester (`ap-com`, `ap-diag`,
-  `ap-per`, `ap-nm`, `ap-core::json`) returns an error on malformed input. Each has tests that feed
-  every truncation, forged lengths and pseudo-random bytes, and the lints `indexing_slicing`,
-  `unwrap_used`, `expect_used` and `panic` are on for library code.
-* **Errors are values.** Each crate has one error enum implementing `std::error::Error`, plus
-  `AutosarError` to flatten it to the numeric `(domain, value)` pair AUTOSAR uses on the wire.
-* **Time is injected.** State machines (`ap-nm`, `ap-phm`, `ap-tsync`, `ap-diag`, the service registry)
-  take an `Arc<dyn Clock>`; tests drive a `ManualClock` and never sleep.
-* **Logic apart from I/O.** `ap-exec` is generic over a `ProcessLauncher`, `ap-diag` and `ap-nm` have no
-  transport, so the behaviour is tested without sockets or processes.
-* **No dependencies yet.** Every crate uses only `std`. See "Why no crates" below.
+* **No `unsafe`.** `unsafe_code = "forbid"` for the whole workspace.
+* **Total decoders.** Every parser of external input (SOME/IP, SD, DoIP, UDS, NM PDUs, DLT, HTTP,
+  JSON, packages, key blobs, storage files) returns an error on malformed input. Tests feed each one
+  every truncation, forged lengths and pseudo-random bytes. `indexing_slicing`, `unwrap_used`,
+  `expect_used` and `panic` are denied in library code by clippy.
+* **Errors are values.** One error enum per crate, implementing `std::error::Error` and
+  `AutosarError` for the numeric (domain, value) pair used on the wire.
+* **Time is injected.** State machines take an `Arc<dyn Clock>`; tests drive a `ManualClock`.
+* **Logic apart from I/O.** EM is generic over a `ProcessLauncher`, SM over a `StateControl`, UCM over
+  `UpdateHooks`; the UDS server, NM and PHM have no transport. Behaviour is tested without processes,
+  and the same code runs behind sockets in the binaries.
+* **Updates are authenticated end to end.** UCM accepts only packages signed by a trusted key and
+  never a downgrade; the update server and transport are not trusted.
 
-## Status against the C++ clusters
+## Differences from the C++ implementation and the specification
 
-| C++ cluster | Rust crate | State |
-|---|---|---|
-| `ara::core` | `ap-core` | Done. `Result`/`Optional`/`Future` are native Rust; the crate keeps only what std lacks: error codes, `InstanceSpecifier`, `Clock`, a strict JSON parser. |
-| `ara::log` | `ap-log` | Console, file and memory sinks, level filtering, lazy formatting. **Missing:** DLT remote sink. |
-| `ara::per` | `ap-per` | Key-value storage (CRC-32, atomic write, `.bak` recovery, quota) and file storage. **Missing:** redundancy/update handling, `ap_per_tool` CLI. |
-| `ara::com` | `ap-com` | SOME/IP header and stream framing, SOME/IP-SD entries and options, payload serialization, TTL service registry, reboot detection. **Missing:** sockets/proxy/skeleton, event buffers, E2E, SOME/IP-TP. |
-| `ara::diag` | `ap-diag` | UDS server: sessions + S3, 0x10 0x11 0x14 0x19(02) 0x22 0x27 0x2E 0x31 0x3E, DTC memory. **Missing:** DoIP/ISO-TP transports, remaining services. |
-| `ara::phm` | `ap-phm` | Alive, deadline and logical supervision with tolerance, latched expiry, recovery callback, global status. **Missing:** cross-process checkpoint channel. |
-| `ara::nm` | `ap-nm` | NM state machine, 8-byte PDU codec, repeat-message handling. **Missing:** bus drivers, partial networks, coordinator. |
-| `ara::tsync` | `ap-tsync` | Time base with slew/step, leap and timeout flags, rate deviation. **Missing:** real time providers. |
-| `ara::exec` + EM | `ap-exec` | Manifests (reads the existing JSON files unchanged), function-group state machine, process start/stop in dependency order, execution errors, `ap-em` binary. **Missing:** state/execution client IPC, resource limits, restart policy. |
-| `ara::crypto` | not started | See below. |
-| `ara::sm`, `ara::ucm` | not started | Depend on `com` transports and `crypto`. |
-| OTA, Cloud, dashboard, demos, Java tools | not started | |
+* The crates follow the SWS behaviour but use Rust idioms, so they are not source compatible with C++
+  `ara::` applications. AUTOSAR's *Explanation of ARA Applications in Rust* describes a separate,
+  application-side API, which is not implemented.
+* Error-domain ids and values are implementation choices and still need checking against the SWS
+  tables (the same open item as in the C++ tree).
+* Event subscription on stream transports uses an in-band `SubscribeEventgroup` entry; SOME/IP over
+  UDP is used only for SD.
+* EM stops processes with `SIGTERM` through `kill(1)`, then `SIGKILL`, because the standard library
+  cannot send other signals without `unsafe`.
+* The cryptographic primitives avoid secret-dependent branches and table lookups but have not had an
+  independent side-channel review. Where dependencies are allowed, replace them with audited crates
+  (`RustCrypto`, `ring`); the `ap-crypto` API does not need to change.
+* Everything is `std`-only because the environment it was written in could not reach crates.io. With
+  dependencies, `serde`/`serde_json`, `clap`, `tokio`, `socket2` and `nix` would replace hand-written
+  parts.
 
-## Why no crates
+## Not implemented yet
 
-The environment this branch was written in could not reach crates.io, so every crate is `std`-only.
-That is a constraint, not a design goal. The first dependencies to add once it is possible:
+| Area | Missing |
+|---|---|
+| crypto | RSA, ECDSA P-256, AES, X.509/PKI, hardware key storage (the C++ tree has these through OpenSSL) |
+| com | E2E protection, SOME/IP-TP, methods and events over UDP, fields, SD find/subscribe over UDP, vsomeip interoperability tests |
+| diag | ISO-TP over SocketCAN, services 0x2A 0x2C 0x85 0x86 0x87 and further 0x19 sub-functions, DTC persistence |
+| exec | Resource limits (scheduling, cgroups), restart policy in EM, start-up and termination timeouts, deterministic client |
+| phm | Checkpoints reported from other processes (each process supervises itself today) |
+| nm / tsync | CAN bus driver, partial networks, NM coordinator; gPTP, PTP hardware clock or NTP time providers |
+| log / per | DLT control messages (runtime log levels); storage redundancy beyond one backup, data migration on update |
+| new clusters | IDSM, firewall, raw data stream (also not started in C++) |
 
-* **`ara::crypto`**: wrap RustCrypto (`sha2`, `hmac`, `aes-gcm`, `ed25519-dalek`, `p256`) with `zeroize`;
-  hand-rolling cryptography is not acceptable, so the cluster was left out rather than faked.
-* **Transports**: `tokio` for the SOME/IP and DoIP sockets, `socket2` for multicast, and `nix` or
-  `rustix` to replace the `kill(1)` call `ap-exec` uses to send SIGTERM.
-* **Tooling**: `clap`, `serde`/`serde_json` (replacing `ap-core::json`), `cargo-fuzz` targets for the
-  parsers, `proptest` for round-trip properties.
+## Repository clean-up left to decide
 
-## Differences from the C++ API
-
-`ara::` is a C++ API defined by the AUTOSAR specification. These crates follow the specification's
-behaviour but use Rust idioms (`Result`, enums, traits) instead of its C++ signatures, so they are not
-source compatible with C++ applications. AUTOSAR's own proposal for Rust applications
-(*Explanation of ARA Applications in Rust*) is a separate, application-side API and is not
-implemented here. Error-domain ids are implementation choices, as in the C++ tree, and still need
-checking against the SWS tables.
-
-## Suggested order for the rest
-
-1. Add dependencies, then `ap-crypto` and the sockets for `ap-com` (proxy/skeleton over UDP, TCP and
-   Unix sockets).
-2. DoIP for `ap-diag`, and the SD daemon on top of the registry.
-3. `ap-sm`, `ap-ucm`, then OTA/Cloud with signed packages.
-4. Port the dashboard and demos, then retire the C++ tree and the Java tools.
+The C++ sources, the CMake build and the Java tools (`Tools/lib`, `Tools/jar`, the `.exe` files) are
+still on this branch. Once the gaps above that matter to you are closed, they can be removed, which
+also removes the binaries listed in `claude/adaptive-platform-plan.md`.

@@ -14,7 +14,10 @@ functional clusters (`ara::*`), platform processes, tools, and a live web consol
 
 </div>
 
-> **Rust rewrite in progress** on branch `rust/rewrite`: a `std`-only Cargo workspace with `unsafe` forbidden. See [doc/rust-rewrite.md](doc/rust-rewrite.md) for status and what is still missing. The C++ code below remains the reference.
+> **Rust implementation** on branch `rust/rewrite`: 17 crates in safe, `std`-only Rust covering every
+> cluster, the platform processes, OTA, the web console, the demos and `apctl`, with 200+ tests and an
+> end-to-end platform demo (`scripts/rust-platform-demo.sh`). Status, design and remaining gaps:
+> [doc/rust-rewrite.md](doc/rust-rewrite.md). The C++ code below remains the reference.
 
 
 ## Contents

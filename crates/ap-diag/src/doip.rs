@@ -311,7 +311,7 @@ pub struct DoipReader<R> {
     buf: Vec<u8>,
 }
 
-/// What [`DoipReader::next`] produced.
+/// What [`DoipReader::read_next`] produced.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadResult {
     /// A message.

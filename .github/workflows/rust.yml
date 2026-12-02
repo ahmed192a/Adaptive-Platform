@@ -25,6 +25,21 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  platform:
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test
+      - run: scripts/rust-platform-demo.sh "$RUNNER_TEMP/ap-rust-platform"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-logs
+          path: ${{ runner.temp }}/ap-rust-platform/*.log
+
   msrv:
     runs-on: ubuntu-latest
     steps:
