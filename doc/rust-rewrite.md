@@ -49,7 +49,7 @@ resulting security events, and a raw data stream whose corrupted frame becomes a
 | `ara::sm`, SM process | `ap-sm` | Start-up, recovery policy with a restart budget and escalation (expired supervisions restart the whole function group, since the process still runs), update sessions (`UpdateRequest`), SOME/IP service; `ap-sm`. |
 | `ara::ucm`, UCM process | `ap-ucm` | Ed25519-signed package format, package manager state machine (transfer, process, activate, finish, rollback, cancel), A/B slots, automatic rollback after repeated failed starts, SOME/IP service, update hooks through state management; `ap-ucm`. |
 | OTA client, Cloud server | `ap-ota` | Package index, resumable download with size and SHA-256 checks, installation through UCM; `ap-ota`, `ap-cloud`. |
-| `ap_dashboard` | `ap-dashboard` | Web console: health, diagnostics, NM, time sync, persistency, key slots, function groups, live log over server-sent events. |
+| `ap_dashboard` | `ap-dashboard` | Web console: health (with the `ap-phm` daemon's supervisions and expiries), diagnostics with persistent DTCs, NM, time sync, persistency, key slots, software update, function groups, firewall probes, IdsM qualified events, a raw data stream, live log over server-sent events. |
 | demo apps | `ap-demos` | `radar`, `supervised-service`, `nm-bus-monitor`, `time-sync-clock`, `persist-logger`, `secure-vault`. |
 | `ap_per_tool`, Java Manifest Builder, Java Service Generator | `ap-tools`, `ap_com::service!` | `apctl`: manifests, keys, packages, persistency, EM, UCM, DoIP, SD. Services are declared in Rust with `service!` instead of generated. |
 | — | `ap-http` | Minimal HTTP/1.1 server and client (limits, ranges, event streams) for the console and the update server. |
