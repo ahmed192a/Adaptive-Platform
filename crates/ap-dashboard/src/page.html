@@ -58,7 +58,7 @@ async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').valu
 async function refresh() {
   const s = await (await fetch('/api/status')).json();
   rows('phm', [['Global status', pill(s.phm.global)], ['Heartbeat supervision', pill(s.phm.heartbeat)], ['Reporting', s.phm.reporting ? 'yes' : 'no']]);
-  rows('dtcs', s.diag.dtcs.map(d => [`DTC ${esc(d.code)}`, `status ${esc(d.status)}`]));
+  rows('dtcs', s.diag.dtcs.map(d => [`DTC ${esc(d.code)}`, `status ${esc(d.status)} · seen in ${esc(d.occurrences)} cycle(s)`]));
   $('nm').innerHTML = s.nm.map((st, i) => `<tr><td>Node ${i + 1}</td><td>${esc(st)} <button onclick="act('/api/nm/request?node=${i + 1}')">request</button> <button onclick="act('/api/nm/release?node=${i + 1}')">release</button></td></tr>`).join('');
   const t = s.tsync.time ? new Date(s.tsync.time * 1000).toISOString() : '—';
   rows('ts', [['Global time', t], ['Synchronized', s.tsync.synchronized], ['Timeout', s.tsync.timeout], ['Time leap', s.tsync.leap], ['Rate deviation', s.tsync.rate_ppm.toFixed(1) + ' ppm']]);

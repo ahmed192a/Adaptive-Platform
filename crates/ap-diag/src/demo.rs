@@ -1,17 +1,50 @@
 //! The demonstration ECU shared by `ap-diag-ecu`, `ap-uds-tester` and the dashboard.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ap_core::Clock;
+use ap_per::PerError;
 
 use crate::doip::EntityConfig;
-use crate::{DiagnosticServer, Nrc, RoutineHandler, SecurityProvider, StaticDid, status};
+use crate::isotp::Addressing;
+use crate::{
+    DiagnosticServer, DtcMemory, Nrc, PerDtcStore, RoutineHandler, SecurityProvider, StaticDid,
+    status,
+};
 
 /// Logical address of the demo ECU.
 pub const ECU_ADDRESS: u16 = 0x1001;
 /// Logical address of the demo tester.
 pub const TESTER_ADDRESS: u16 = 0x0E00;
+/// CAN identifier the demo ECU receives physical requests on.
+pub const CAN_REQUEST_ID: u32 = 0x7E0;
+/// CAN identifier the demo ECU responds on.
+pub const CAN_RESPONSE_ID: u32 = 0x7E8;
+/// Functional (broadcast) request identifier.
+pub const CAN_FUNCTIONAL_ID: u32 = 0x7DF;
+
+/// ISO-TP identifiers of the demo ECU.
+#[must_use]
+pub fn ecu_can_addressing() -> Addressing {
+    Addressing {
+        tx_id: CAN_RESPONSE_ID,
+        rx_id: CAN_REQUEST_ID,
+        functional_id: Some(CAN_FUNCTIONAL_ID),
+    }
+}
+
+/// ISO-TP identifiers of a tester talking to the demo ECU.
+#[must_use]
+pub fn tester_can_addressing() -> Addressing {
+    Addressing {
+        tx_id: CAN_REQUEST_ID,
+        rx_id: CAN_RESPONSE_ID,
+        functional_id: None,
+    }
+}
+
 /// VIN reported by the demo ECU.
 pub const VIN: &[u8; 17] = b"APRUST00000000001";
 
@@ -73,10 +106,26 @@ pub fn server(clock: Arc<dyn Clock>) -> DiagnosticServer {
     s.add_did(0x0200, StaticDid::writable(vec![0x10]), 1);
     s.add_routine(0x0301, SelfTest::default());
     s.set_security_provider(XorSecurity::default());
-    s.dtcs()
-        .report(0x0012_3456, status::TEST_FAILED | status::CONFIRMED);
-    s.dtcs().report(0x000A_BCDE, status::PENDING);
+    seed_dtcs(s.dtcs());
     s
+}
+
+fn seed_dtcs(dtcs: &mut DtcMemory) {
+    dtcs.report(0x0012_3456, status::TEST_FAILED | status::CONFIRMED);
+    dtcs.report(0x000A_BCDE, status::PENDING);
+}
+
+/// The demo server with its fault memory saved in the persistency file `path`. A new file starts
+/// with the two demo DTCs; an existing one keeps what the last run left (cleared DTCs stay cleared).
+pub fn persistent_server(clock: Arc<dyn Clock>, path: &Path) -> Result<DiagnosticServer, PerError> {
+    let fresh = !path.exists();
+    let mut s = server(clock);
+    let mut dtcs = DtcMemory::with_store(PerDtcStore::open(path)?)?;
+    if fresh {
+        seed_dtcs(&mut dtcs);
+    }
+    s.set_dtc_memory(dtcs);
+    Ok(s)
 }
 
 /// DoIP identity of the demo ECU.

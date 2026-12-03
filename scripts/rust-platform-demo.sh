@@ -8,7 +8,8 @@
 # PREPARE_ONLY=1 only builds and writes the run directory (key, packages, manifests); the demo video
 # recorder (Tools/demo/record_rust_demo.py) uses that. SKIP_BUILD=1 skips the build.
 #
-# Ports used on 127.0.0.1: 8080 (dashboard), 8888 (update server), 13400 (DoIP).
+# Ports used on 127.0.0.1: 8080 (dashboard), 8888 (update server), 13400 (DoIP), 13500-13501/udp
+# (virtual CAN bus).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,7 +46,8 @@ cat > manifests/execution_manifest.json <<JSON
    "Arguments": ["--root", "ucm", "--trust", "$PUB", "--service", "ucm.sock", "--sm", "sm.sock"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
-  {"Process_name": "diag_ecu", "Executable": "$BIN/ap-diag-ecu", "Arguments": ["--bind", "127.0.0.1:13400"],
+  {"Process_name": "diag_ecu", "Executable": "$BIN/ap-diag-ecu", "Arguments": ["--bind", "127.0.0.1:13400",
+     "--can", "127.0.0.1:13500", "--can-peer", "127.0.0.1:13501", "--dtc-store", "dtc.kv"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
   {"Process_name": "radar", "Executable": "$BIN/radar", "Arguments": ["--serve", "radar.sock"],
@@ -79,6 +81,11 @@ sleep 0.5
 
 step "Diagnostics: scripted UDS session over DoIP"
 "$BIN/ap-uds-tester" --ecu 127.0.0.1:13400 | tail -3
+
+step "Diagnostics: the same ECU over ISO-TP on a virtual CAN bus"
+can() { "$BIN/ap-uds-tester" --can 127.0.0.1:13501 --can-peer 127.0.0.1:13500 --send "$1"; }
+echo "VIN (segmented response): $(can 22F190)"
+echo "DTCs after the session cleared them: $(can 190A)"
 
 step "Communication: radar client against the radar process"
 timeout 10 "$BIN/radar" --client radar.sock

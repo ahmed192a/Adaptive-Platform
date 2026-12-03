@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 ap-core.workspace = true
 ap-log.workspace = true
+ap-per.workspace = true
 
 [lints]
 workspace = true

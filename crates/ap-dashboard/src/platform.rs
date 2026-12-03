@@ -124,9 +124,11 @@ impl Platform {
             })
             .collect();
         let time = TimeBase::new(TsConfig::default(), Arc::clone(&clock));
+        let diag = demo::persistent_server(Arc::clone(&clock), &data_dir.join("dtc.kv"))
+            .map_err(|e| format!("fault memory: {e}"))?;
         log.info(format_args!("dashboard platform started (boot #{boots})"));
         Ok(Self {
-            diag: demo::server(Arc::clone(&clock)),
+            diag,
             clock,
             log,
             phm,
@@ -187,6 +189,7 @@ impl Platform {
                 Json::object([
                     ("code", Json::from(format!("{:06X}", d.code))),
                     ("status", Json::from(format!("{:02X}", d.status))),
+                    ("occurrences", Json::from(u32::from(d.occurrences))),
                 ])
             })
             .collect();

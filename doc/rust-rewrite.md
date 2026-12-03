@@ -15,7 +15,7 @@ asserts the outcome of every step and re-encodes the recording to `doc/img/rust-
 
 ```sh
 cargo test --workspace                       # every crate, plus end-to-end tests over real sockets
-cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test   # 36 UDS checks over DoIP
+cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test   # 103 UDS checks over DoIP and ISO-TP
 scripts/rust-platform-demo.sh                # the whole platform, see below
 ```
 
@@ -33,9 +33,9 @@ its function group, and shuts the machine down.
 | `ara::core` | `ap-core` | `AutosarError`/`ErrorCode` (domain + value), validated `InstanceSpecifier`, injectable `Clock`, strict depth-limited JSON parser and writer. `Result`, `Optional` and `Future` are native Rust. |
 | `ara::log` | `ap-log` | Logger with lazy formatting; console, file, memory and tee sinks; **DLT v1 remote sink** for DLT Viewer. |
 | `ara::per` | `ap-per` | Key-value storage (CRC-32, atomic write, `.bak` fallback, quota) and file storage (name validation, quota). |
-| `ara::com` | `ap-com` | SOME/IP header, stream framing and payload serialization; SOME/IP-SD entries and options; TTL service registry; **TCP and Unix-socket transport** with concurrent calls and events; **`service!` macro** generating typed proxies, skeletons and service traits; SD offers over UDP with reboot detection. |
-| `ara::diag` | `ap-diag` | UDS server (0x10 0x11 0x14 0x19/02 0x22 0x27 0x2E 0x31 0x3E, sessions, S3, security lock-out, DTC memory); **DoIP** server, client and vehicle identification; `ap-diag-ecu`, `ap-uds-tester`. |
-| `ara::crypto` | `ap-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, Ed25519, X25519, OS random numbers, zeroizing secrets; key slots with usage policy, persisted sealed and bound to slot name and policy. Checked against RFC vectors and random OpenSSL vectors. |
+| `ara::com` | `ap-com` | SOME/IP header, stream framing and payload serialization; SOME/IP-SD entries and options; TTL service registry; **TCP, UDP and Unix-socket transport** with concurrent calls and events, **SOME/IP-TP** segmentation over UDP, **fields** (getter, setter, notifier); **E2E profile 4**; **`service!` macro** generating typed proxies, skeletons and service traits; SD offers, find and eventgroup subscription over UDP with reboot detection. |
+| `ara::diag` | `ap-diag` | UDS server (0x10 0x11 0x14 0x19/01 02 06 0A 0x22 0x27 0x28 0x2C 0x2E 0x31 0x3E 0x85 0x87, sessions, S3, security lock-out); fault memory with operation cycles, confirmation, occurrence counters and **persistence through `ap-per`**; **DoIP** server, client and vehicle identification; **ISO-TP** (single, first, consecutive and flow-control frames, block size, STmin, wait frames, 32-bit lengths, functional addressing) over a UDP virtual CAN bus; `ap-diag-ecu`, `ap-uds-tester`. |
+| `ara::crypto` | `ap-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, **AES-128/192/256 (GCM, CTR, CBC)**, Ed25519, X25519, **ECDSA P-256** (RFC 6979), **RSA** (PKCS#1 v1.5 and PSS, key generation), **X.509** parsing and chain validation, OS random numbers, zeroizing secrets; key slots with usage policy (Ed25519, X25519, ECDSA, ChaCha20-Poly1305, AES-GCM, HMAC), persisted sealed and bound to slot name and policy. Checked against RFC and NIST vectors and OpenSSL-generated vectors and certificates. |
 | `ara::phm` | `ap-phm` | Alive, deadline and logical supervision; tolerance, latched expiry, recovery callback, global status. |
 | `ara::nm` | `ap-nm` | NM state machine, 8-byte PDU codec, UDP bus driver. |
 | `ara::tsync` | `ap-tsync` | Time base with slewing, stepping, leap and timeout flags, rate deviation. |
@@ -86,9 +86,9 @@ its function group, and shuts the machine down.
 
 | Area | Missing |
 |---|---|
-| crypto | RSA, ECDSA P-256, AES, X.509/PKI, hardware key storage (the C++ tree has these through OpenSSL) |
-| com | E2E protection, SOME/IP-TP, methods and events over UDP, fields, SD find/subscribe over UDP, vsomeip interoperability tests |
-| diag | ISO-TP over SocketCAN, services 0x2A 0x2C 0x85 0x86 0x87 and further 0x19 sub-functions, DTC persistence |
+| crypto | Hardware key storage (HSM/TPM), certificate revocation lists |
+| com | vsomeip interoperability tests, E2E profiles other than 4 |
+| diag | A `SocketCAN` interface (needs `libc`; the `CanInterface` trait is ready for it), services 0x2A and 0x86, snapshot records |
 | exec | Resource limits (scheduling, cgroups), restart policy in EM, start-up and termination timeouts, deterministic client |
 | phm | Checkpoints reported from other processes (each process supervises itself today) |
 | nm / tsync | CAN bus driver, partial networks, NM coordinator; gPTP, PTP hardware clock or NTP time providers |

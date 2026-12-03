@@ -1,20 +1,24 @@
-//! `ap-uds-tester`: a DoIP tester that runs a scripted UDS session against an ECU and reports
-//! every check, or sends single requests.
+//! `ap-uds-tester`: a tester that runs a scripted UDS session against an ECU and reports every
+//! check, or sends single requests. It talks DoIP, or ISO-TP on a UDP virtual CAN bus.
 //!
 //! ```text
-//! ap-uds-tester [--ecu HOST:PORT] [--target ADDR]     scripted session (default 127.0.0.1:13400)
-//! ap-uds-tester --self-test                           start the demo ECU in-process and test it
-//! ap-uds-tester [--ecu HOST:PORT] --send 22F190       one request, response printed as hex
+//! ap-uds-tester [--ecu HOST:PORT] [--target ADDR]     scripted session over DoIP (default 127.0.0.1:13400)
+//! ap-uds-tester --can ADDR --can-peer ADDR            scripted session over ISO-TP (ids 0x7E0/0x7E8)
+//! ap-uds-tester --self-test                           both transports against in-process ECUs
+//! ap-uds-tester [transport options] --send 22F190     one request, response printed as hex
 //! ```
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use ap_core::SystemClock;
-use ap_diag::demo;
-use ap_diag::doip::{ClientError, DoipClient, DoipServer};
+use ap_diag::doip::{DoipClient, DoipServer};
+use ap_diag::isotp::{self, Config, IsoTpSocket, UdpCan};
+use ap_diag::{DiagnosticServer, demo};
 
 const QUIET: Duration = Duration::from_millis(300);
 
@@ -30,22 +34,63 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The connection to the ECU.
+enum Link {
+    Doip { client: DoipClient, target: u16 },
+    Can(IsoTpSocket<UdpCan>),
+}
+
+impl Link {
+    fn doip(addr: SocketAddr, target: u16) -> Result<Self, String> {
+        let client = DoipClient::connect(addr, demo::TESTER_ADDRESS).map_err(|e| e.to_string())?;
+        Ok(Self::Doip { client, target })
+    }
+
+    fn can(bind: &str, peer: SocketAddr) -> Result<Self, String> {
+        let can = UdpCan::bind(bind, vec![peer]).map_err(|e| format!("--can {bind}: {e}"))?;
+        Ok(Self::Can(IsoTpSocket::new(
+            can,
+            demo::tester_can_addressing(),
+            Config::default(),
+        )))
+    }
+
+    fn request(&mut self, req: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Doip { client, target } => client
+                .request(*target, req, QUIET)
+                .map_err(|e| e.to_string()),
+            Self::Can(socket) => socket.request(req, QUIET).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Doip { .. } => "DoIP",
+            Self::Can(_) => "ISO-TP on virtual CAN",
+        }
+    }
+}
+
 struct Session {
-    client: DoipClient,
-    target: u16,
+    link: Link,
     passed: usize,
     failed: usize,
 }
 
 impl Session {
-    fn send(&mut self, req: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
-        self.client.request(self.target, req, QUIET)
+    fn tally(&mut self, ok: bool) {
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+        }
     }
 
     /// Sends `req` and checks the response against `expect` (`None`: no response expected).
     fn check(&mut self, name: &str, req: &str, expect: Option<&str>) -> Option<Vec<u8>> {
         let req = unhex(req).unwrap_or_default();
-        let got = self.send(&req);
+        let got = self.link.request(&req);
         let ok = match (&got, expect) {
             (Ok(Some(resp)), Some(prefix)) => hex(resp).starts_with(&prefix.to_lowercase()),
             (Ok(None), None) => true,
@@ -61,11 +106,7 @@ impl Session {
             if ok { "PASS" } else { "FAIL" },
             hex(&req)
         );
-        if ok {
-            self.passed += 1;
-        } else {
-            self.failed += 1;
-        }
+        self.tally(ok);
         got.ok().flatten()
     }
 
@@ -93,10 +134,11 @@ impl Session {
     }
 }
 
-fn scripted(addr: SocketAddr, target: u16) -> Result<(usize, usize), ClientError> {
+/// The scripted session; expects the demo ECU in its start-up state.
+fn scripted(link: Link) -> (usize, usize) {
+    println!("UDS session over {}\n", link.name());
     let mut s = Session {
-        client: DoipClient::connect(addr, demo::TESTER_ADDRESS)?,
-        target,
+        link,
         passed: 0,
         failed: 0,
     };
@@ -115,6 +157,24 @@ fn scripted(addr: SocketAddr, target: u16) -> Result<(usize, usize), ClientError
         Some("7f2e7f"),
     );
     s.check("security access refused in default", "2701", Some("7f277f"));
+    s.check(
+        "communication control refused in default",
+        "280301",
+        Some("7f287f"),
+    );
+    s.check("DTC setting refused in default", "8502", Some("7f857f"));
+    s.check(
+        "define DID F300 from VIN and serial number",
+        "2C01F300F1900104F18C0108",
+        Some("6c01f300"),
+    );
+    s.check(
+        "read dynamically defined DID",
+        "22F300",
+        Some(&format!("62f300{}{}", hex(b"APRU"), hex(b"SN000042"))),
+    );
+    s.check("clear DID F300", "2C03F300", Some("6c03f300"));
+    s.check("cleared DID is gone", "22F300", Some("7f2231"));
     s.check("enter extended session", "1003", Some("5003"));
     s.check("write configuration DID", "2E01001234", Some("6e0100"));
     s.check("read configuration back", "220100", Some("6201001234"));
@@ -129,6 +189,20 @@ fn scripted(addr: SocketAddr, target: u16) -> Result<(usize, usize), ClientError
     s.check("self-test results", "31030301", Some("710303010000000"));
     s.check("unsupported routine operation", "31020301", Some("7f3112"));
     s.check("unknown routine", "31019999", Some("7f3131"));
+    s.check("disable normal transmission", "280101", Some("6801"));
+    s.check("invalid communication type", "280100", Some("7f2831"));
+    s.check("DTC setting off", "8502", Some("c502"));
+    s.check("DTC setting on", "8501", Some("c501"));
+    s.check("link control: verify 500 kbit/s", "870112", Some("c701"));
+    s.check("link control: transition", "8703", Some("c703"));
+    s.check("transition without verification", "8703", Some("7f8724"));
+    s.check("count confirmed DTCs", "190108", Some("59010f010001"));
+    s.check("supported DTCs", "190A", Some("590a0f123456090abcde04"));
+    s.check(
+        "occurrence counter of DTC 123456",
+        "1906123456FF",
+        Some("5906123456090101"),
+    );
     s.check("read confirmed DTCs", "190208", Some("59020f12345609"));
     s.check("read pending DTCs", "190204", Some("59020f0abcde04"));
     s.check("clear one DTC", "14123456", Some("54"));
@@ -136,7 +210,7 @@ fn scripted(addr: SocketAddr, target: u16) -> Result<(usize, usize), ClientError
     s.check("clear all DTCs", "14FFFFFF", Some("54"));
     s.check("tester present, response suppressed", "3E80", None);
     s.check("invalid session", "1009", Some("7f1012"));
-    s.check("unsupported service", "8500", Some("7f8511"));
+    s.check("unsupported service", "8300", Some("7f8311"));
     s.check("request too short", "10", Some("7f1013"));
     s.check("ECU hard reset", "1101", Some("5101"));
     s.check("back to default session", "1001", Some("5001"));
@@ -145,104 +219,150 @@ fn scripted(addr: SocketAddr, target: u16) -> Result<(usize, usize), ClientError
         "2E020042",
         Some("7f2e7f"),
     );
-    let source = s.client.alive_check()?;
-    let alive = source == target;
-    println!(
-        "{} {:<44} -> {source:#06x}",
-        if alive { "PASS" } else { "FAIL" },
-        "DoIP alive check"
-    );
-    if alive {
-        s.passed += 1;
-    } else {
-        s.failed += 1;
+    if let Link::Doip { client, target } = &mut s.link {
+        let target = *target;
+        let (ok, shown) = match client.alive_check() {
+            Ok(source) => (source == target, format!("{source:#06x}")),
+            Err(e) => (false, format!("error: {e}")),
+        };
+        println!(
+            "{} {:<44} -> {shown}",
+            if ok { "PASS" } else { "FAIL" },
+            "DoIP alive check"
+        );
+        s.tally(ok);
     }
-    Ok((s.passed, s.failed))
+    println!();
+    (s.passed, s.failed)
+}
+
+/// A demo ECU on DoIP in this process; the server lives as long as the returned value.
+fn local_doip_ecu() -> Result<(DoipServer, SocketAddr), String> {
+    let diag = Arc::new(Mutex::new(demo::server(Arc::new(SystemClock::new()))));
+    let server = DoipServer::bind("127.0.0.1:0", demo::entity(), diag)
+        .map_err(|e| format!("cannot start the in-process ECU: {e}"))?;
+    let addr = server.local_addr();
+    Ok((server, addr))
+}
+
+/// A demo ECU on a virtual CAN bus in this process; returns its bus address and a stop flag.
+fn local_can_ecu(tester: SocketAddr) -> Result<(SocketAddr, Arc<AtomicBool>), String> {
+    let can = UdpCan::bind("127.0.0.1:0", vec![tester]).map_err(|e| e.to_string())?;
+    let addr = can.local_addr().map_err(|e| e.to_string())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let diag: Mutex<DiagnosticServer> = Mutex::new(demo::server(Arc::new(SystemClock::new())));
+    thread::spawn(move || {
+        let mut socket = IsoTpSocket::new(can, demo::ecu_can_addressing(), Config::default());
+        isotp::serve(&mut socket, &diag, &flag)
+    });
+    Ok((addr, stop))
+}
+
+fn self_test() -> Result<(usize, usize), String> {
+    let (_server, addr) = local_doip_ecu()?;
+    let (p1, f1) = scripted(Link::doip(addr, demo::ECU_ADDRESS)?);
+
+    let mut tester = UdpCan::bind("127.0.0.1:0", vec![]).map_err(|e| e.to_string())?;
+    let (ecu, stop) = local_can_ecu(tester.local_addr().map_err(|e| e.to_string())?)?;
+    tester.add_peer(ecu);
+    let socket = IsoTpSocket::new(tester, demo::tester_can_addressing(), Config::default());
+    let (p2, f2) = scripted(Link::Can(socket));
+    stop.store(true, Ordering::Relaxed);
+    Ok((p1 + p2, f1 + f2))
+}
+
+struct Options {
+    ecu: String,
+    target: u16,
+    can: Option<String>,
+    can_peer: Option<SocketAddr>,
+    send: Option<String>,
+    self_test: bool,
+}
+
+fn parse() -> Result<Options, String> {
+    let mut o = Options {
+        ecu: "127.0.0.1:13400".into(),
+        target: demo::ECU_ADDRESS,
+        can: None,
+        can_peer: None,
+        send: None,
+        self_test: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--self-test" {
+            o.self_test = true;
+            continue;
+        }
+        let v = args.next().ok_or_else(|| format!("{a} needs a value"))?;
+        match a.as_str() {
+            "--ecu" => o.ecu = v,
+            "--target" => {
+                o.target = u16::from_str_radix(v.trim_start_matches("0x"), 16)
+                    .map_err(|e| format!("--target {v}: {e}"))?;
+            }
+            "--can" => o.can = Some(v),
+            "--can-peer" => {
+                o.can_peer = Some(v.parse().map_err(|e| format!("--can-peer {v}: {e}"))?);
+            }
+            "--send" => o.send = Some(v),
+            _ => return Err(format!("unknown option {a}")),
+        }
+    }
+    Ok(o)
+}
+
+fn link(o: &Options) -> Result<Link, String> {
+    match (&o.can, o.can_peer) {
+        (Some(bind), Some(peer)) => Link::can(bind, peer),
+        (None, None) => {
+            let addr = o.ecu.parse().map_err(|e| format!("--ecu {}: {e}", o.ecu))?;
+            Link::doip(addr, o.target)
+        }
+        _ => Err("--can and --can-peer go together".into()),
+    }
+}
+
+fn run(o: &Options) -> Result<(usize, usize), String> {
+    if o.self_test {
+        return self_test();
+    }
+    let mut link = link(o)?;
+    if let Some(req) = &o.send {
+        let bytes = unhex(req).ok_or("--send expects hex")?;
+        match link.request(&bytes)? {
+            Some(r) => println!("{}", hex(&r)),
+            None => println!("(no response)"),
+        }
+        return Ok((0, 0));
+    }
+    Ok(scripted(link))
 }
 
 fn main() -> ExitCode {
-    let mut ecu = "127.0.0.1:13400".to_owned();
-    let mut target = demo::ECU_ADDRESS;
-    let mut send: Option<String> = None;
-    let mut self_test = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--ecu" => ecu = args.next().unwrap_or_default(),
-            "--target" => {
-                target = args
-                    .next()
-                    .and_then(|v| u16::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-                    .unwrap_or(target);
-            }
-            "--send" => send = args.next(),
-            "--self-test" => self_test = true,
-            _ => {
-                eprintln!(
-                    "usage: ap-uds-tester [--ecu HOST:PORT] [--target HEX] [--send HEX | --self-test]"
-                );
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let _local;
-    let addr: SocketAddr = if self_test {
-        let diag = Arc::new(Mutex::new(demo::server(Arc::new(SystemClock::new()))));
-        match DoipServer::bind("127.0.0.1:0", demo::entity(), diag) {
-            Ok(s) => {
-                let a = s.local_addr();
-                _local = s;
-                a
-            }
-            Err(e) => {
-                eprintln!("cannot start the in-process ECU: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        match ecu.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("--ecu {ecu}: {e}");
-                return ExitCode::from(2);
-            }
+    let o = match parse() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!(
+                "{e}\nusage: ap-uds-tester [--ecu HOST:PORT] [--target HEX] [--can ADDR --can-peer ADDR] [--send HEX | --self-test]"
+            );
+            return ExitCode::from(2);
         }
     };
-
-    if let Some(req) = send {
-        let Some(bytes) = unhex(&req) else {
-            eprintln!("--send expects hex");
-            return ExitCode::from(2);
-        };
-        return match DoipClient::connect(addr, demo::TESTER_ADDRESS)
-            .and_then(|mut c| c.request(target, &bytes, QUIET))
-        {
-            Ok(Some(r)) => {
-                println!("{}", hex(&r));
-                ExitCode::SUCCESS
-            }
-            Ok(None) => {
-                println!("(no response)");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    match scripted(addr, target) {
+    match run(&o) {
+        Ok((0, 0)) => ExitCode::SUCCESS,
         Ok((passed, 0)) => {
-            println!("\n{passed} checks passed");
+            println!("{passed} checks passed");
             ExitCode::SUCCESS
         }
         Ok((passed, failed)) => {
-            println!("\n{passed} passed, {failed} FAILED");
+            println!("{passed} passed, {failed} FAILED");
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("session aborted: {e}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
