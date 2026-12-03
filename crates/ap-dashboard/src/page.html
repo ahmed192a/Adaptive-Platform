@@ -26,6 +26,11 @@
   .row { display:flex; gap:8px; margin-top:8px; } .row input { flex:1; }
   pre { margin:0; max-height:260px; overflow:auto; font:12px/1.5 ui-monospace, monospace; }
   .muted { color:var(--muted); }
+  .row.wrap { flex-wrap:wrap; }
+  #canchart { width:100%; height:120px; display:block; margin:6px 0 2px; }
+  #canchart .score { fill:none; stroke:var(--accent); stroke-width:1.6; }
+  #canchart .thr { stroke:var(--bad); stroke-dasharray:5 4; stroke-width:1.2; }
+  #canchart .grid { stroke:var(--line); stroke-width:1; } #canchart text { fill:var(--muted); font:11px system-ui; }
 </style>
 </head>
 <body>
@@ -48,6 +53,11 @@
     <div class="row"><button onclick="act('/api/fw/state?state=Running')">Running rules</button><button onclick="act('/api/fw/state?state=Workshop')">Workshop rules</button></div>
     <p class="muted" id="fwout"></p><details><summary class="muted">nftables script</summary><pre id="nft"></pre></details></section>
   <section id="idsmcard" class="span2"><h2>Intrusion detection (IdsM)</h2><table id="idsm"></table><table id="qsev"></table></section>
+  <section id="cancard" class="span2"><h2>CAN intrusion detection (self-supervised Transformer)</h2>
+    <svg id="canchart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Window score over the last 15 seconds"></svg>
+    <table id="can"></table>
+    <div class="row wrap"><button onclick="canAttack('gear')">Gear spoofing</button><button onclick="canAttack('rpm')">RPM spoofing</button><button onclick="canAttack('dos')">DoS</button><button onclick="canAttack('fuzzy')">Fuzzy</button><button onclick="canAttack('masquerade')">Masquerade</button></div>
+    <p class="muted" id="canout">Attacks last 4 s. The window score is the Mahalanobis distance of the encoder's embedding from normal traffic.</p></section>
   <section id="rdscard"><h2>Raw data stream</h2><table id="rds"></table>
     <div class="row"><button onclick="act('/api/rds/corrupt')">Inject a corrupted frame</button></div></section>
   <section class="wide"><h2>Live log</h2><pre id="log"></pre></section>
@@ -63,6 +73,16 @@ async function act(path, body) {
 }
 async function uds() { $('udsout').textContent = await act('/api/diag', $('uds').value); }
 async function probe(kind) { $('fwout').textContent = await act(`/api/fw/probe?kind=${kind}`); }
+async function canAttack(kind) { $('canout').textContent = await act(`/api/canids/attack?kind=${kind}`); }
+function canChart(c) {
+  const W = 600, H = 120, lo = 1, hi = 4.5;   // log10 of the score
+  const y = v => H - 14 - (Math.min(hi, Math.max(lo, Math.log10(Math.max(v, 1)))) - lo) / (hi - lo) * (H - 22);
+  const n = 150, pts = c.history.map((v, i) => `${(W * (i + n - c.history.length) / (n - 1)).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const t = y(c.threshold);
+  const grid = [10, 100, 1000, 10000].map(v => `<line class="grid" x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}"/><text x="4" y="${y(v) - 3}">${v}</text>`).join('');
+  $('canchart').innerHTML = grid + `<line class="thr" x1="0" x2="${W}" y1="${t}" y2="${t}"/><text x="${W - 4}" y="${t - 4}" text-anchor="end">threshold ${c.threshold.toFixed(0)}</text>` +
+    `<polyline class="score" points="${pts}"/><text x="${W - 4}" y="${H - 2}" text-anchor="end">last 15 s</text>`;
+}
 async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').value)}&value=${encodeURIComponent($('pv').value)}`); }
 async function refresh() {
   const s = await (await fetch('/api/status')).json();
@@ -79,6 +99,17 @@ async function refresh() {
   rows('idsm', s.idsm.stats.map(t => [esc(t.name), `${t.reported} reported · ${t.qualified} qualified · ${t.dropped} filtered`]));
   rows('qsev', s.idsm.events.length ? s.idsm.events.map(e => [`${pill('QSEv', 'bad')} ${esc(e.name)} ×${e.count}`, esc(e.context)]) : [['<span class="muted">No qualified security events</span>', '']]);
   if (s.rds) rows('rds', [['Endpoint', esc(s.rds.endpoint)], ['Frames received', s.rds.frames], ['Throughput', s.rds.rate.toFixed(2) + ' MB/s'], ['Data', s.rds.megabytes.toFixed(1) + ' MB'], ['Checksum errors', s.rds.errors ? pill(String(s.rds.errors), 'bad') : pill('0', 'ok')]]);
+  if (s.canids) {
+    const c = s.canids;
+    canChart(c);
+    rows('can', [
+      ['Model', `${esc(c.model)} · ${c.parameters.toLocaleString()} parameters · ${c.pretrained ? 'pre-trained (MMM)' : 'untrained control'}`],
+      ['Bus', `${Math.round(c.rate).toLocaleString()} frames/s · ${c.windows.toLocaleString()} windows scored`],
+      ['Window score', `${c.peak.toFixed(0)} (threshold ${c.threshold.toFixed(0)})`],
+      ['State', c.alarm ? pill('ANOMALY', 'bad') : pill('normal', 'ok')],
+      ['Injected attack', c.attack ? pill(c.attack, 'failed') : '<span class="muted">none</span>'],
+      ['Alarms', c.episodes]]);
+  }
   if (s.ucm) {
     $('ucm').innerHTML = `<p>State: <b>${esc(s.ucm.state)}</b></p><table>` + (s.ucm.clusters.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.version)} ${pill(c.state, c.state === 'present' ? 'ok' : 'failed')}</td></tr>`).join('') || '<tr><td>No clusters installed</td><td></td></tr>') + '</table>';
   }

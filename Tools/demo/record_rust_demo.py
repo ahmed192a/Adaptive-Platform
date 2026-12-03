@@ -159,6 +159,22 @@ def step_rds(d):
     d.caption("A corrupted frame fails its CRC and is reported to IdsM as an RDS_INTEGRITY event", 4)
 
 
+def step_canids(d):
+    d.scroll_to("#cancard")
+    d.wait_text("#can", "normal", 15)
+    d.caption("CAN intrusion detection: the paper's self-supervised Transformer scores the vehicle bus, no attack labels", 4.5)
+    d.page.get_by_role("button", name="Gear spoofing").click()
+    d.wait_text("#can", "ANOMALY", 10)
+    d.caption("Gear spoofing: forged transmission frames push the window score far over the threshold", 4)
+    d.wait_text("#qsev", "CAN_ANOMALY", 10)
+    d.caption("Each second of alarms becomes one qualified CAN_ANOMALY event in IdsM", 3)
+    d.wait_text("#can", "normal", 15)
+    d.page.get_by_role("button", name="Masquerade").click()
+    d.wait_text("#can", "masquerade", 5)
+    d.caption("A masquerade replaces the real gear frames and keeps their timing: the untrained encoder misses it", 4.5)
+    d.caption("That is the case the paper pre-trains for; export a pre-trained model with Tools/canids/export_model.py", 4)
+
+
 def step_nm(d):
     d.scroll_to("#nm")
     d.page.locator("#nm button[onclick*='request?node=2']").click()
@@ -182,11 +198,11 @@ def step_keys(d):
 def step_final(d):
     d.page.evaluate("window.scrollTo(0, 0)")
     d.caption("Time sync follows a 50 ppm fast grandmaster: slewed, never stepping backwards", 3.5)
-    d.caption("20 crates, safe Rust, no dependencies: github.com/ahmed192a/Adaptive-Platform (rust/rewrite)", 4)
+    d.caption("21 crates, safe Rust, no dependencies: github.com/ahmed192a/Adaptive-Platform (rust/rewrite)", 4)
 
 
-STEPS = [step_overview, step_update, step_recovery, step_phm, step_diag, step_security, step_rds, step_nm,
-         step_keys, step_final]
+STEPS = [step_overview, step_update, step_recovery, step_phm, step_diag, step_security, step_canids, step_rds,
+         step_nm, step_keys, step_final]
 
 
 def make_media(src_webm, out_dir, gif):

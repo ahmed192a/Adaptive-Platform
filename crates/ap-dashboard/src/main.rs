@@ -8,9 +8,10 @@
 //!
 //! ```text
 //! ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET]
-//!              (default 127.0.0.1:8080)
+//!              [--canids-model FILE]   (default 127.0.0.1:8080; the CAN IDS uses its bundled model)
 //! ```
 
+mod canids;
 mod platform;
 mod rds;
 mod security;
@@ -111,6 +112,7 @@ fn main() -> ExitCode {
         None,
         None,
     );
+    let mut canids_model: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match (a.as_str(), args.next()) {
@@ -119,9 +121,10 @@ fn main() -> ExitCode {
             ("--em-control", Some(v)) => em = Some(PathBuf::from(v)),
             ("--ucm", Some(v)) => ucm = Some(PathBuf::from(v)),
             ("--phm", Some(v)) => phm = Some(PathBuf::from(v)),
+            ("--canids-model", Some(v)) => canids_model = Some(PathBuf::from(v)),
             _ => {
                 eprintln!(
-                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET]"
+                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET] [--canids-model FILE]"
                 );
                 return ExitCode::from(2);
             }
@@ -142,6 +145,11 @@ fn main() -> ExitCode {
             }
             if let Err(e) = p.start_rds() {
                 log.warn(format_args!("raw data stream demo not started: {e}"));
+            }
+            if let Err(e) = p.start_canids(canids_model.as_deref()) {
+                log.warn(format_args!(
+                    "CAN intrusion detection demo not started: {e}"
+                ));
             }
             if let Some(Err(e)) = ap_exec::control::report_running() {
                 log.warn(format_args!("cannot report Running: {e}"));

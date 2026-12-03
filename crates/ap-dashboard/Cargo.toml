@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ap-canids.workspace = true
 ap-core.workspace = true
 ap-com.workspace = true
 ap-crypto.workspace = true

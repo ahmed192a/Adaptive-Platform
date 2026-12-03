@@ -110,6 +110,12 @@ can() { "$BIN/ap-uds-tester" --can 127.0.0.1:13501 --can-peer 127.0.0.1:13500 --
 echo "VIN (segmented response): $(can 22F190)"
 echo "DTCs after the session cleared them: $(can 190A)"
 
+step "Intrusion detection on the CAN bus: the self-supervised model (ap-canids)"
+MODEL="$REPO/crates/ap-canids/models/demo-micro.json"
+"$BIN/ap-canids" verify --model "$MODEL"
+for a in gear dos masquerade; do "$BIN/ap-canids" simulate --seconds 20 --seed 3 --attack "$a" --out "can_$a.csv" > /dev/null; done
+"$BIN/ap-canids" eval --model "$MODEL" can_gear.csv can_dos.csv can_masquerade.csv
+
 step "Communication: radar client against the radar process"
 timeout 10 "$BIN/radar" --client radar.sock
 

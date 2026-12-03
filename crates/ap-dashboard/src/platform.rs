@@ -18,8 +18,9 @@ use ap_per::{KeyValueStorage, Value};
 use ap_phm::{CheckpointId, Status, Supervision, SupervisionId, Supervisor};
 use ap_tsync::{Config as TsConfig, TimeBase};
 
+use crate::canids::CanIdsDemo;
 use crate::rds::RdsDemo;
-use crate::security::{RDS_INTEGRITY, Security, UDS_INVALID_KEY};
+use crate::security::{CAN_ANOMALY, RDS_INTEGRITY, Security, UDS_INVALID_KEY};
 
 const ALIVE: CheckpointId = CheckpointId(1);
 const FUNCTION_GROUPS: [&str; 3] = ["MachineFG", "FG_1", "FG_2"];
@@ -42,6 +43,7 @@ pub(crate) struct Platform {
     phm_service: Option<PathBuf>,
     security: Security,
     rds: Option<RdsDemo>,
+    canids: Option<CanIdsDemo>,
 }
 
 fn nm_state(s: NmState) -> &'static str {
@@ -150,6 +152,7 @@ impl Platform {
             phm_service: None,
             security,
             rds: None,
+            canids: None,
             ucm,
         })
     }
@@ -160,8 +163,27 @@ impl Platform {
         Ok(())
     }
 
+    /// Starts the CAN intrusion detection demo with the model file at `path`, or the bundled one.
+    pub(crate) fn start_canids(&mut self, path: Option<&Path>) -> Result<(), String> {
+        let model = match path {
+            Some(p) => {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                ap_canids::Model::from_json(&text).map_err(|e| format!("{}: {e}", p.display()))?
+            }
+            None => ap_canids::demo_model().map_err(|e| e.to_string())?,
+        };
+        self.canids = Some(CanIdsDemo::start(model, &self.log.with_context("can"))?);
+        Ok(())
+    }
+
     /// Advances the simulation; call every 100 ms.
     pub(crate) fn tick(&mut self) {
+        if let Some(c) = &self.canids {
+            for context in c.take_events() {
+                self.security.report(CAN_ANOMALY, &context);
+            }
+        }
         if let Some(rds) = &self.rds {
             for frame in rds.take_bad_frames() {
                 self.security.report(
@@ -298,6 +320,10 @@ impl Platform {
             ("fw", self.security.firewall_json()),
             ("idsm", self.security.idsm_json()),
             ("rds", self.rds.as_ref().map_or(Json::Null, RdsDemo::json)),
+            (
+                "canids",
+                self.canids.as_ref().map_or(Json::Null, CanIdsDemo::json),
+            ),
         ])
     }
 
@@ -367,6 +393,25 @@ impl Platform {
         ])
     }
 
+    /// Starts or stops an attack on the simulated bus of the CAN IDS demo.
+    fn can_attack(&self, kind: &str) -> Result<String, String> {
+        let c = self
+            .canids
+            .as_ref()
+            .ok_or("the CAN IDS demo is not running")?;
+        if kind == "stop" {
+            c.inject(None);
+            return Ok("attack stopped".into());
+        }
+        let attack =
+            ap_canids::Attack::parse(kind).ok_or_else(|| format!("unknown attack `{kind}`"))?;
+        c.inject(Some(attack));
+        Ok(format!(
+            "{attack} attack injected for {} s",
+            crate::canids::ATTACK_SECONDS
+        ))
+    }
+
     fn act(&mut self, req: &Request) -> Result<String, String> {
         let p = |name: &str| {
             req.query_param(name)
@@ -395,6 +440,7 @@ impl Platform {
             }
             "/api/fw/probe" => self.security.probe(&p("kind")?),
             "/api/fw/state" => self.security.set_state(&p("state")?),
+            "/api/canids/attack" => self.can_attack(&p("kind")?),
             "/api/rds/corrupt" => {
                 self.rds
                     .as_ref()
@@ -748,6 +794,57 @@ mod tests {
         let rds = p.status().get("rds").unwrap().clone();
         assert_eq!(rds.get("errors").unwrap().as_u64(), Some(1));
         assert!(rds.get("frames").unwrap().as_u64().unwrap() >= 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn can_ids_alarms_become_security_events() {
+        let (mut p, clock, sink, dir) = platform("canids");
+        p.start_canids(None).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        p.tick();
+        let can = p.status().get("canids").unwrap().clone();
+        assert_eq!(
+            can.get("alarm").unwrap().as_bool(),
+            Some(false),
+            "normal traffic"
+        );
+        assert!(can.get("frames").unwrap().as_u64().unwrap() > 300);
+        assert!(
+            post(&mut p, "/api/canids/attack?kind=gear", "")
+                .1
+                .contains("gear attack injected")
+        );
+        assert_eq!(post(&mut p, "/api/canids/attack?kind=nope", "").0, 400);
+        let mut seen = false;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            clock.advance(Duration::from_millis(100)); // IdsM aggregation runs on the platform clock
+            p.tick();
+            let idsm = p.status().get("idsm").unwrap().clone();
+            if idsm
+                .get("events")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.get("name").unwrap().as_str() == Some("CAN_ANOMALY"))
+            {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the alarm was reported to IdsM");
+        assert!(
+            sink.records()
+                .iter()
+                .any(|r| r.message.contains("CAN IDS: anomaly"))
+        );
+        assert!(
+            post(&mut p, "/api/canids/attack?kind=stop", "")
+                .1
+                .contains("stopped")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

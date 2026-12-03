@@ -14,10 +14,10 @@ functional clusters (`ara::*`), platform processes, tools, and a live web consol
 
 </div>
 
-> **Rust implementation** on branch `rust/rewrite`: 20 crates in safe, `std`-only Rust covering every
-> cluster (including intrusion detection, firewall and raw data stream), the platform processes, OTA,
-> the web console, the demos and `apctl`, with 290 tests and an end-to-end platform demo
-> (`scripts/rust-platform-demo.sh`). Status, design and remaining gaps:
+> **Rust implementation** on branch `rust/rewrite`: 21 crates in safe, `std`-only Rust covering every
+> cluster (including intrusion detection, firewall and raw data stream), the self-supervised CAN
+> intrusion detector of the SSL paper (`ap-canids`), the platform processes, OTA, the web console, the
+> demos and `apctl`, with 320 tests and an end-to-end platform demo (`scripts/rust-platform-demo.sh`). Status, design and remaining gaps:
 > [doc/rust-rewrite.md](doc/rust-rewrite.md). The C++ code below remains the reference.
 >
 > [![Rust platform demo](doc/img/rust-platform-demo.gif)](doc/img/rust-platform-demo.mp4)

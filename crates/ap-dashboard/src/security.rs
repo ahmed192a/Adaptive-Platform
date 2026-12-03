@@ -21,6 +21,8 @@ pub(crate) const FW_FORBIDDEN_SERVICE: u16 = 0x8002;
 pub(crate) const UDS_INVALID_KEY: u16 = 0x8003;
 /// A raw data frame failed its checksum.
 pub(crate) const RDS_INTEGRITY: u16 = 0x8004;
+/// The self-supervised CAN intrusion detector raised an alarm.
+pub(crate) const CAN_ANOMALY: u16 = 0x8005;
 
 const FIREWALL: &str = r#"{"Firewall": {"Initial_state": "Running", "Rule_sets": [
   {"State": "Running", "Inbound_default": "drop", "Outbound_default": "accept", "Rules": [
@@ -94,6 +96,15 @@ impl Security {
                 "RDS_INTEGRITY",
                 ReportingMode::Detailed,
                 FilterChain::default(),
+            ),
+            event(
+                CAN_ANOMALY,
+                "CAN_ANOMALY",
+                ReportingMode::Detailed,
+                FilterChain {
+                    aggregation: Some(Duration::from_secs(1)),
+                    ..FilterChain::default()
+                },
             ),
         ];
         let limits = Limits {

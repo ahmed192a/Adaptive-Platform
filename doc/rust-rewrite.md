@@ -1,7 +1,7 @@
 # Rust implementation
 
-Branch `rust/rewrite` implements the platform as a Cargo workspace of 20 crates (about 30 000 lines,
-290 tests) written in safe Rust with only the standard library. The C++ tree is untouched and stays
+Branch `rust/rewrite` implements the platform as a Cargo workspace of 21 crates (about 34 000 lines,
+320 tests) written in safe Rust with only the standard library. The C++ tree is untouched and stays
 as the reference; nothing under `crates/` depends on it except the manifests in `App/Manifests`, which
 both implementations read.
 
@@ -30,7 +30,9 @@ state management give up on its function group, and shuts the machine down.
 
 The video shows the same platform through the console, plus the parts the console hosts itself: the
 firewall judging probes and a port scan, the intrusion detection manager aggregating and qualifying the
-resulting security events, and a raw data stream whose corrupted frame becomes a security event.
+resulting security events, the self-supervised CAN intrusion detector catching a spoofing attack (and,
+as the paper predicts for an untrained encoder, missing a masquerade), and a raw data stream whose
+corrupted frame becomes a security event.
 
 ## Crates
 
@@ -55,7 +57,66 @@ resulting security events, and a raw data stream whose corrupted frame becomes a
 | — | `ap-http` | Minimal HTTP/1.1 server and client (limits, ranges, event streams) for the console and the update server. |
 | `ara::idsm` (new) | `ap-idsm` | Intrusion detection system manager: security event types with reporting modes, filter chain (machine state, sampling, aggregation, threshold), qualification, global rate and traffic limitation, statistics. |
 | Firewall (new) | `ap-fw` | Rule sets per machine state, stateful evaluation (replies to accepted flows), CIDR and port-range matching, rules that report security events, hit counters, JSON configuration, `nftables` script generation. |
+| IdsM sensor (new) | `ap-canids` | The self-supervised CAN intrusion detector of the SSL paper (masked message modeling): the paper's features, the Transformer encoder with PyTorch semantics, Ledoit-Wolf Mahalanobis scoring, k-of-n smoothing, context scores for masquerades, a streaming detector reporting to IdsM, a model format with golden vectors, and the `ap-canids` command. See below. |
 | `ara::rds` (new) | `ap-rds` | Raw data stream server and client over TCP: `WaitForConnection`, `Connect`, `ReadData`, `WriteData` with timeouts, `Shutdown`, statistics. |
+
+## CAN intrusion detection (SSL model)
+
+`ap-canids` runs the model of *Self-Supervised Masked Message Modeling for Label-Free and Real-Time
+Intrusion Detection on Automotive CAN Bus* (repository `ahmed192a/SSL`) inside the platform, as a sensor
+of the intrusion detection manager. Training stays in PyTorch; inference is safe Rust:
+
+| Step | Where |
+|---|---|
+| 11 features per frame (`dlc/8`, bytes/255, log gaps overall and per ID), ID tokens, 20-frame windows | `features`, `model::windows` |
+| Encoder: `proj + emb + pe`, `TransformerEncoderLayer` × blocks (post-norm, ReLU), mean-pooled after every block | `nn::Encoder` |
+| Ledoit-Wolf mean and precision of normal embeddings, squared Mahalanobis distance, percentile threshold | `stats::Mahalanobis`, `Model::fit_scorer` |
+| 2-of-3 smoothing, scoring every 10th window, no scoring until every ID has appeared once | `detector::Detector` |
+| Masked-ID likelihood and byte reconstruction for masquerades (3 × 20 encoder passes per window) | `nn::Heads::context_scores`, `Model::fit_context` |
+
+The Rust code is checked against an independent NumPy, pandas and scikit-learn reference
+(`Tools/canids/reference.py`, written from the training scripts and PyTorch's definitions): features
+match to 1e-6, embeddings to 2e-5, context scores to 1e-4 and the Ledoit-Wolf estimate to 1e-9
+(`crates/ap-canids/tests/parity.rs`). A model exported from PyTorch carries golden vectors that
+`ap-canids verify` compares the same way.
+
+**Using a trained model.** At the end of a training script (for example `ssl_can_ids_v5_road.py` on
+Kaggle), call `export_mmm` from `Tools/canids/export_model.py`, or export a saved `state_dict` with its
+command line. Then:
+
+```sh
+ap-canids verify --model model_micro.json
+ap-canids fit --model model_micro.json --train ambient_a.log,ambient_b.log --val ambient_c.log \
+    --percentile 99.9 --k 2 --n 3 --stride 10 [--context] --out fitted.json
+ap-canids eval --model fitted.json [--scoring context] attack_capture.csv
+ap-dashboard --canids-model fitted.json        # the console's CAN card uses it
+ap-canids run --model fitted.json --can 127.0.0.1:13502 --can-peer 127.0.0.1:13503   # a live bus
+```
+
+Captures are `candump -l` logs (ROAD) or Car Hacking Dataset files, whose `T`/`R` flags label the frames.
+
+**The bundled demo model** (`crates/ap-canids/models/demo-micro.json`, rebuilt by
+`Tools/canids/build_demo_model.sh`) is the paper's *untrained* control: the micro encoder (18,400
+parameters) with PyTorch's default initialization, because no PyTorch training was possible where this
+was written. Its scorer is fitted on 120 s of the simulated bus (27 IDs, about 1,900 frames/s). On
+separate simulated captures (windows every 10 frames, threshold p99.9):
+
+| Capture | AUROC | F1 at threshold | F1 with 2-of-3 |
+|---|---|---|---|
+| DoS (ID 0x000 every 0.3 ms) | 1.0000 | 1.0000 | 0.9995 |
+| Fuzzy (random IDs and data every 0.5 ms) | 1.0000 | 1.0000 | 0.9994 |
+| Gear spoofing (0x43F every 1 ms) | 0.9999 | 0.9997 | 0.9989 |
+| RPM spoofing (0x316 every 1 ms) | 1.0000 | 0.9997 | 0.9989 |
+| Masquerade (real 0x43F frames replaced, timing kept) | 0.51 | 0 | 0 |
+| 120 s of normal traffic | — | FPR 0.04 % | no alarm |
+
+This reproduces the paper's own finding: flooding, fuzzing and spoofing change timing and ID rates, so
+an untrained encoder already separates them; masquerades do not, and need the pre-trained model's
+context scores. These numbers are for the simulator, not for the Car Hacking or ROAD data.
+
+Speed, one thread, release build: about 7,000 frames/s when every window is scored (stride 1,
+including feature extraction) and about 70,000 frames/s at stride 10, against bus budgets of about
+4,000 (500 kbit/s) and 9,000 frames/s (1 Mbit/s).
 
 ## Principles
 
@@ -105,6 +166,7 @@ resulting security events, and a raw data stream whose corrupted frame becomes a
 | phm | Health channels, supervision of the platform processes themselves |
 | nm / tsync | CAN bus driver for NM; gPTP and PTP hardware clocks |
 | log / per | DLT `GetLogInfo` and trace status; encrypted storage |
+| CAN IDS | A pre-trained model in the repository (needs a PyTorch run on the Car Hacking or ROAD data, see above); context scoring is slow (60 encoder passes per window) |
 | new clusters | IdsM daemon with a sensor socket and a reporter to a back end; firewall applied to the kernel automatically (`nft -f` needs root); raw data stream over TLS |
 
 ## Repository clean-up left to decide
