@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 ap-core.workspace = true
+ap-com.workspace = true
 ap-crypto.workspace = true
 ap-diag.workspace = true
 ap-exec.workspace = true
@@ -18,6 +19,7 @@ ap-nm.workspace = true
 ap-per.workspace = true
 ap-phm.workspace = true
 ap-tsync.workspace = true
+ap-ucm.workspace = true
 
 [lints]
 workspace = true

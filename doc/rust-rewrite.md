@@ -5,7 +5,11 @@ Branch `rust/rewrite` implements the platform as a Cargo workspace of 17 crates 
 as the reference; nothing under `crates/` depends on it except the manifests in `App/Manifests`, which
 both implementations read.
 
-![Rust web console](img/rust-dashboard.png)
+[![Rust platform demo](img/rust-platform-demo.gif)](img/rust-platform-demo.mp4)
+
+The video is recorded by `Tools/demo/record_rust_demo.py` (`python3 -I Tools/demo/record_rust_demo.py --gif`
+after `cargo build --release --workspace`). It starts the whole platform, drives the console in Chrome,
+asserts the outcome of every step and re-encodes the recording to `doc/img/rust-platform-demo.mp4` and `.gif`.
 
 ## Quick start
 

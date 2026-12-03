@@ -26,6 +26,7 @@ dependencies = [
 name = "ap-dashboard"
 version = "0.3.0"
 dependencies = [
+ "ap-com",
  "ap-core",
  "ap-crypto",
  "ap-diag",
@@ -36,6 +37,7 @@ dependencies = [
  "ap-per",
  "ap-phm",
  "ap-tsync",
+ "ap-ucm",
 ]
 
 [[package]]

@@ -35,6 +35,7 @@ pub(crate) struct Platform {
     time: TimeBase,
     last_sync: Duration,
     em_control: Option<PathBuf>,
+    ucm: Option<PathBuf>,
 }
 
 fn nm_state(s: NmState) -> &'static str {
@@ -62,6 +63,7 @@ impl Platform {
         log: Logger,
         data_dir: &Path,
         em_control: Option<PathBuf>,
+        ucm: Option<PathBuf>,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
         let mut phm = Supervisor::new(Arc::clone(&clock));
@@ -136,6 +138,7 @@ impl Platform {
             time,
             last_sync: Duration::ZERO,
             em_control,
+            ucm,
         })
     }
 
@@ -273,6 +276,40 @@ impl Platform {
                 ]),
             ),
             ("em", em),
+            ("ucm", self.ucm_status()),
+        ])
+    }
+
+    fn ucm_status(&self) -> Json {
+        let Some(path) = &self.ucm else {
+            return Json::Null;
+        };
+        let Ok(proxy) = ap_ucm::service::ucm_service::Proxy::connect(
+            &ap_com::transport::LocalAddr::Unix(path.clone()),
+        ) else {
+            return Json::object([
+                ("state", Json::from("unreachable")),
+                ("clusters", Json::Array(Vec::new())),
+            ]);
+        };
+        let clusters = proxy
+            .get_sw_cluster_info()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(n, v, st)| {
+                Json::object([
+                    ("name", Json::from(n)),
+                    ("version", Json::from(v)),
+                    ("state", Json::from(st)),
+                ])
+            })
+            .collect();
+        Json::object([
+            (
+                "state",
+                Json::from(proxy.current_status().unwrap_or_else(|e| e.to_string())),
+            ),
+            ("clusters", Json::Array(clusters)),
         ])
     }
 
@@ -399,7 +436,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let clock = Arc::new(ManualClock::new());
         let sink = Arc::new(MemorySink::default());
-        let p = Platform::new(clock.clone(), logger(sink.clone()), &dir, None).unwrap();
+        let p = Platform::new(clock.clone(), logger(sink.clone()), &dir, None, None).unwrap();
         (p, clock, sink, dir)
     }
 
@@ -460,6 +497,7 @@ mod tests {
                 == Some("boot_count"))
         );
         assert_eq!(s.get("em"), Some(&Json::Null));
+        assert_eq!(s.get("ucm"), Some(&Json::Null));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

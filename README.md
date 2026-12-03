@@ -18,6 +18,10 @@ functional clusters (`ara::*`), platform processes, tools, and a live web consol
 > cluster, the platform processes, OTA, the web console, the demos and `apctl`, with 200+ tests and an
 > end-to-end platform demo (`scripts/rust-platform-demo.sh`). Status, design and remaining gaps:
 > [doc/rust-rewrite.md](doc/rust-rewrite.md). The C++ code below remains the reference.
+>
+> [![Rust platform demo](doc/img/rust-platform-demo.gif)](doc/img/rust-platform-demo.mp4)
+>
+> *Recorded by `Tools/demo/record_rust_demo.py`, which starts the whole platform and asserts every step.*
 
 
 ## Contents

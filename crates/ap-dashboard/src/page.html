@@ -40,6 +40,7 @@
   <section><h2>Persistency</h2><table id="per"></table>
     <div class="row"><input id="pk" placeholder="key"><input id="pv" placeholder="value"><button onclick="per()">Store</button></div></section>
   <section><h2>Key slots</h2><table id="keys"></table></section>
+  <section><h2>Software update (UCM)</h2><div id="ucm" class="muted">Not connected (start with --ucm).</div></section>
   <section><h2>Execution management</h2><div id="em" class="muted">Not connected (start with --em-control).</div></section>
   <section class="wide"><h2>Live log</h2><pre id="log"></pre></section>
 </main>
@@ -47,7 +48,7 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const rows = (el, list) => { $(el).innerHTML = list.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join(''); };
-const pill = s => `<span class="pill ${esc(s)}">${esc(s)}</span>`;
+const pill = (s, cls = s) => `<span class="pill ${esc(cls)}">${esc(s)}</span>`;
 async function act(path, body) {
   const r = await fetch(path, { method: 'POST', body: body || '' });
   const j = await r.json(); refresh(); return j.ok ?? ('error: ' + j.error);
@@ -62,7 +63,10 @@ async function refresh() {
   const t = s.tsync.time ? new Date(s.tsync.time * 1000).toISOString() : '—';
   rows('ts', [['Global time', t], ['Synchronized', s.tsync.synchronized], ['Timeout', s.tsync.timeout], ['Time leap', s.tsync.leap], ['Rate deviation', s.tsync.rate_ppm.toFixed(1) + ' ppm']]);
   rows('per', s.per.map(e => [esc(e.key), esc(e.value)]));
-  $('keys').innerHTML = s.keys.map(k => `<tr><td>${esc(k.slot)} ${pill(k.state === 'loaded' ? 'ok' : k.state === 'corrupted' ? 'bad' : 'empty')} <button onclick="act('/api/keys/generate?slot=${esc(k.slot)}')">generate</button></td><td>${esc(k.public.slice(0, 12))}${k.public ? '…' : ''}</td></tr>`).join('');
+  $('keys').innerHTML = s.keys.map(k => `<tr><td>${esc(k.slot)} ${pill(k.state, k.state === 'loaded' ? 'ok' : k.state === 'corrupted' ? 'bad' : 'empty')} <button onclick="act('/api/keys/generate?slot=${esc(k.slot)}')">generate</button></td><td>${esc(k.public.slice(0, 12))}${k.public ? '…' : ''}</td></tr>`).join('');
+  if (s.ucm) {
+    $('ucm').innerHTML = `<p>State: <b>${esc(s.ucm.state)}</b></p><table>` + (s.ucm.clusters.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.version)} ${pill(c.state, c.state === 'present' ? 'ok' : 'failed')}</td></tr>`).join('') || '<tr><td>No clusters installed</td><td></td></tr>') + '</table>';
+  }
   if (s.em) {
     $('em').innerHTML = '<table>' + Object.entries(s.em.groups).map(([g, m]) => `<tr><td>${esc(g)}</td><td>${esc(m)} <button onclick="act('/api/em?fg=${esc(g)}&mode=on')">on</button> <button onclick="act('/api/em?fg=${esc(g)}&mode=off')">off</button></td></tr>`).join('') + `</table><p class="muted">Running: ${esc(s.em.running.join(', ') || 'none')}</p>`;
   }

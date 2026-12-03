@@ -7,7 +7,7 @@
 //! to loopback unless told otherwise.
 //!
 //! ```text
-//! ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET]     (default 127.0.0.1:8080)
+//! ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET]   (default 127.0.0.1:8080)
 //! ```
 
 mod platform;
@@ -20,6 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use ap_core::SystemClock;
+use ap_exec::control::{Notification, StateClient};
 use ap_http::{Request, Response, Server};
 use ap_log::MemorySink;
 
@@ -42,10 +43,43 @@ fn log_stream(sink: Arc<MemorySink>) -> Response {
     })
 }
 
+/// Copies execution-management notifications into the console log, reconnecting as needed.
+fn follow_em(path: PathBuf, log: ap_log::Logger) {
+    thread::spawn(move || {
+        loop {
+            if let Ok(mut events) = StateClient::connect(&path)
+                .map_err(|e| e.to_string())
+                .and_then(StateClient::subscribe)
+            {
+                while let Some(n) = events.next_notification() {
+                    match n {
+                        Notification::ExecutionError {
+                            process,
+                            function_group,
+                            code,
+                        } => log.error(format_args!(
+                            "{process} terminated unexpectedly in {function_group} (exit {})",
+                            code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                        )),
+                        Notification::StateChanged {
+                            function_group,
+                            mode,
+                        } => {
+                            log.info(format_args!("{function_group} is now {mode}"));
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
 fn main() -> ExitCode {
-    let (mut bind, mut data, mut em) = (
+    let (mut bind, mut data, mut em, mut ucm) = (
         "127.0.0.1:8080".to_owned(),
         PathBuf::from("dashboard-data"),
+        None,
         None,
     );
     let mut args = std::env::args().skip(1);
@@ -54,15 +88,21 @@ fn main() -> ExitCode {
             ("--bind", Some(v)) => bind = v,
             ("--data", Some(v)) => data = v.into(),
             ("--em-control", Some(v)) => em = Some(PathBuf::from(v)),
+            ("--ucm", Some(v)) => ucm = Some(PathBuf::from(v)),
             _ => {
-                eprintln!("usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET]");
+                eprintln!(
+                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET]"
+                );
                 return ExitCode::from(2);
             }
         }
     }
     let sink = Arc::new(MemorySink::default());
     let log = logger(Arc::clone(&sink));
-    let platform = match Platform::new(Arc::new(SystemClock::new()), log.clone(), &data, em) {
+    if let Some(path) = em.clone() {
+        follow_em(path, log.with_context("em"));
+    }
+    let platform = match Platform::new(Arc::new(SystemClock::new()), log.clone(), &data, em, ucm) {
         Ok(p) => Arc::new(Mutex::new(p)),
         Err(e) => {
             eprintln!("cannot start the platform: {e}");

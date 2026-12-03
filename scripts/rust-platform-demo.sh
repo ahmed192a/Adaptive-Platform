@@ -5,6 +5,9 @@
 #
 #   scripts/rust-platform-demo.sh [RUN_DIR]
 #
+# PREPARE_ONLY=1 only builds and writes the run directory (key, packages, manifests); the demo video
+# recorder (Tools/demo/record_rust_demo.py) uses that. SKIP_BUILD=1 skips the build.
+#
 # Ports used on 127.0.0.1: 8080 (dashboard), 8888 (update server), 13400 (DoIP).
 set -euo pipefail
 
@@ -13,8 +16,10 @@ RUN="${1:-/tmp/ap-rust-platform}"
 BIN="$REPO/target/release"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
-step "Building (release)"
-cargo build --release --workspace --manifest-path "$REPO/Cargo.toml" 2>&1 | tail -1
+if [ "${SKIP_BUILD:-}" != 1 ]; then
+  step "Building (release)"
+  cargo build --release --workspace --manifest-path "$REPO/Cargo.toml" 2>&1 | tail -1
+fi
 
 rm -rf "$RUN" && mkdir -p "$RUN/manifests" "$RUN/cloud" "$RUN/build"
 cd "$RUN"
@@ -47,7 +52,7 @@ cat > manifests/execution_manifest.json <<JSON
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
   {"Process_name": "dashboard", "Executable": "$BIN/ap-dashboard",
-   "Arguments": ["--bind", "127.0.0.1:8080", "--data", "dashboard", "--em-control", "em.sock"],
+   "Arguments": ["--bind", "127.0.0.1:8080", "--data", "dashboard", "--em-control", "em.sock", "--ucm", "ucm.sock"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
   {"Process_name": "ota", "Executable": "$BIN/ap-ota",
@@ -60,6 +65,7 @@ cat > manifests/execution_manifest.json <<JSON
 ]}}
 JSON
 "$BIN/apctl" manifest validate manifests | tail -8
+if [ "${PREPARE_ONLY:-}" = 1 ]; then exit 0; fi
 
 step "Starting the update server (off-board) and execution management"
 "$BIN/ap-cloud" --dir cloud --bind 127.0.0.1:8888 > cloud.log 2>&1 &
