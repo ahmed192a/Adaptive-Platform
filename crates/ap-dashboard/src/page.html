@@ -27,10 +27,11 @@
   pre { margin:0; max-height:260px; overflow:auto; font:12px/1.5 ui-monospace, monospace; }
   .muted { color:var(--muted); }
   .row.wrap { flex-wrap:wrap; }
-  #canchart { width:100%; height:120px; display:block; margin:6px 0 2px; }
-  #canchart .score { fill:none; stroke:var(--accent); stroke-width:1.6; }
-  #canchart .thr { stroke:var(--bad); stroke-dasharray:5 4; stroke-width:1.2; }
-  #canchart .grid { stroke:var(--line); stroke-width:1; } #canchart text { fill:var(--muted); font:11px system-ui; }
+  .chart { width:100%; height:120px; display:block; margin:6px 0 2px; }
+  .chart .score { fill:none; stroke:var(--accent); stroke-width:1.6; }
+  .chart .thr { stroke:var(--bad); stroke-dasharray:5 4; stroke-width:1.2; }
+  .chart .inj { fill:var(--bad); opacity:.14; }
+  .chart .grid { stroke:var(--line); stroke-width:1; } .chart text { fill:var(--muted); font:11px system-ui; }
 </style>
 </head>
 <body>
@@ -54,10 +55,15 @@
     <p class="muted" id="fwout"></p><details><summary class="muted">nftables script</summary><pre id="nft"></pre></details></section>
   <section id="idsmcard" class="span2"><h2>Intrusion detection (IdsM)</h2><table id="idsm"></table><table id="qsev"></table></section>
   <section id="cancard" class="span2"><h2>CAN intrusion detection (self-supervised Transformer)</h2>
-    <svg id="canchart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Window score over the last 15 seconds"></svg>
+    <svg id="canchart" class="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Window score over the last 15 seconds"></svg>
     <table id="can"></table>
     <div class="row wrap"><button onclick="canAttack('gear')">Gear spoofing</button><button onclick="canAttack('rpm')">RPM spoofing</button><button onclick="canAttack('dos')">DoS</button><button onclick="canAttack('fuzzy')">Fuzzy</button><button onclick="canAttack('masquerade')">Masquerade</button></div>
     <p class="muted" id="canout">Attacks last 4 s. The window score is the Mahalanobis distance of the encoder's embedding from normal traffic.</p></section>
+  <section id="replaycard" class="span2" hidden><h2>Recorded vehicle traffic (ROAD dataset, pre-trained model)</h2>
+    <svg id="replaychart" class="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Context score of the replayed capture, with the windows that hold injected frames shaded"></svg>
+    <table id="replay"></table>
+    <div class="row wrap" id="replaybtns"></div>
+    <p class="muted" id="replayout">Real CAN traffic of a vehicle from the ROAD dataset (Verma et al., CC BY 4.0), replayed in real time. Shaded: windows that hold injected frames, from the dataset's labels. The score is the larger of the standardized masked-ID likelihood and byte reconstruction error of the pre-trained encoder.</p></section>
   <section id="rdscard"><h2>Raw data stream</h2><table id="rds"></table>
     <div class="row"><button onclick="act('/api/rds/corrupt')">Inject a corrupted frame</button></div></section>
   <section class="wide"><h2>Live log</h2><pre id="log"></pre></section>
@@ -82,6 +88,16 @@ function canChart(c) {
   const grid = [10, 100, 1000, 10000].map(v => `<line class="grid" x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}"/><text x="4" y="${y(v) - 3}">${v}</text>`).join('');
   $('canchart').innerHTML = grid + `<line class="thr" x1="0" x2="${W}" y1="${t}" y2="${t}"/><text x="${W - 4}" y="${t - 4}" text-anchor="end">threshold ${c.threshold.toFixed(0)}</text>` +
     `<polyline class="score" points="${pts}"/><text x="${W - 4}" y="${H - 2}" text-anchor="end">last 15 s</text>`;
+}
+async function replay(name) { $('replayout').textContent = await act(name ? `/api/canreplay/play?name=${encodeURIComponent(name)}` : '/api/canreplay/stop'); }
+function replayChart(c) {
+  const W = 600, H = 120, n = 300, h = c.history, vals = h.map(p => p[0]);
+  const hi = Math.max(c.threshold * 2, 1, ...vals), lo = Math.min(-2, ...vals);
+  const y = v => H - 14 - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo) * (H - 22), x = i => W * i / (n - 1);
+  const shade = h.map((p, i) => p[1] ? `<rect class="inj" x="${x(i).toFixed(1)}" y="0" width="${(W / (n - 1) + 0.6).toFixed(1)}" height="${H - 14}"/>` : '').join('');
+  const t = y(c.threshold), zero = y(0);
+  $('replaychart').innerHTML = shade + `<line class="grid" x1="0" x2="${W}" y1="${zero}" y2="${zero}"/><line class="thr" x1="0" x2="${W}" y1="${t}" y2="${t}"/><text x="${W - 4}" y="${t - 4}" text-anchor="end">threshold ${c.threshold.toFixed(2)}</text>` +
+    `<polyline class="score" points="${h.map((p, i) => `${x(i).toFixed(1)},${y(p[0]).toFixed(1)}`).join(' ')}"/><text x="${W - 4}" y="${H - 2}" text-anchor="end">${c.position.toFixed(0)} of ${c.seconds.toFixed(0)} s</text>`;
 }
 async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').value)}&value=${encodeURIComponent($('pv').value)}`); }
 async function refresh() {
@@ -109,6 +125,21 @@ async function refresh() {
       ['State', c.alarm ? pill('ANOMALY', 'bad') : pill('normal', 'ok')],
       ['Injected attack', c.attack ? pill(c.attack, 'failed') : '<span class="muted">none</span>'],
       ['Alarms', c.episodes]]);
+  }
+  if (s.canreplay) {
+    const c = s.canreplay;
+    $('replaycard').hidden = false;
+    if (!$('replaybtns').childElementCount) {
+      $('replaybtns').innerHTML = c.captures.map(k => `<button onclick="replay('${esc(k.name)}')">${esc(k.title)} (${k.seconds.toFixed(0)} s)</button>`).join('') + '<button onclick="replay()">Stop</button>';
+    }
+    replayChart(c);
+    rows('replay', [
+      ['Model', `${esc(c.model)} · ${esc(c.scoring)} score`],
+      ['Capture', c.capture ? `${esc(c.capture)} · ${c.playing ? 'playing' : 'finished'} · ${c.frames.toLocaleString()} frames` : '<span class="muted">choose a capture below</span>'],
+      ['Window score', `${c.score.toFixed(2)} (threshold ${c.threshold.toFixed(2)})`],
+      ['State', c.alarm ? pill('ANOMALY', 'bad') : pill('normal', 'ok')],
+      ['Injected frames in the window (label)', c.injected ? pill('yes', 'failed') : '<span class="muted">no</span>'],
+      ['Result so far', `alarms in ${c.hits} of ${c.attack_windows} windows with injected frames · false alarms in ${c.false_alarms} of ${c.normal_windows} attack-free windows`]]);
   }
   if (s.ucm) {
     $('ucm').innerHTML = `<p>State: <b>${esc(s.ucm.state)}</b></p><table>` + (s.ucm.clusters.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.version)} ${pill(c.state, c.state === 'present' ? 'ok' : 'failed')}</td></tr>`).join('') || '<tr><td>No clusters installed</td><td></td></tr>') + '</table>';

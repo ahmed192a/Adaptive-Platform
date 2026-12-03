@@ -19,6 +19,7 @@ use ap_phm::{CheckpointId, Status, Supervision, SupervisionId, Supervisor};
 use ap_tsync::{Config as TsConfig, TimeBase};
 
 use crate::canids::CanIdsDemo;
+use crate::canreplay::CanReplayDemo;
 use crate::rds::RdsDemo;
 use crate::security::{CAN_ANOMALY, RDS_INTEGRITY, Security, UDS_INVALID_KEY};
 
@@ -44,6 +45,7 @@ pub(crate) struct Platform {
     security: Security,
     rds: Option<RdsDemo>,
     canids: Option<CanIdsDemo>,
+    canreplay: Option<CanReplayDemo>,
 }
 
 fn nm_state(s: NmState) -> &'static str {
@@ -153,6 +155,7 @@ impl Platform {
             security,
             rds: None,
             canids: None,
+            canreplay: None,
             ucm,
         })
     }
@@ -177,12 +180,25 @@ impl Platform {
         Ok(())
     }
 
+    /// Starts the replay of recorded vehicle traffic: the labelled captures of `dir` through the
+    /// pre-trained model file at `model`.
+    pub(crate) fn start_canreplay(&mut self, model: &Path, dir: &Path) -> Result<(), String> {
+        let text =
+            std::fs::read_to_string(model).map_err(|e| format!("{}: {e}", model.display()))?;
+        let m =
+            ap_canids::Model::from_json(&text).map_err(|e| format!("{}: {e}", model.display()))?;
+        self.canreplay = Some(CanReplayDemo::start(m, dir, &self.log.with_context("can"))?);
+        Ok(())
+    }
+
     /// Advances the simulation; call every 100 ms.
     pub(crate) fn tick(&mut self) {
-        if let Some(c) = &self.canids {
-            for context in c.take_events() {
-                self.security.report(CAN_ANOMALY, &context);
-            }
+        let can = (self.canids.as_ref().map(CanIdsDemo::take_events))
+            .into_iter()
+            .chain(self.canreplay.as_ref().map(CanReplayDemo::take_events))
+            .flatten();
+        for context in can.collect::<Vec<_>>() {
+            self.security.report(CAN_ANOMALY, &context);
         }
         if let Some(rds) = &self.rds {
             for frame in rds.take_bad_frames() {
@@ -226,11 +242,9 @@ impl Platform {
             .and_then(|p| StateClient::connect(p).ok())
     }
 
-    /// The JSON snapshot behind `/api/status`.
-    pub(crate) fn status(&mut self) -> Json {
-        let dtcs = self.dtc_json();
-        let kv: Vec<Json> = self
-            .kv
+    /// Persistency entries for the status snapshot.
+    fn per_json(&self) -> Vec<Json> {
+        self.kv
             .keys()
             .map(|k| {
                 let v = match self.kv.get(k) {
@@ -241,9 +255,12 @@ impl Platform {
                 };
                 Json::object([("key", Json::from(k)), ("value", Json::from(v))])
             })
-            .collect();
-        let slots: Vec<Json> = self
-            .keys
+            .collect()
+    }
+
+    /// Key slots for the status snapshot.
+    fn keys_json(&self) -> Vec<Json> {
+        self.keys
             .slot_names()
             .map(|name| {
                 let state = match self.keys.state(name) {
@@ -263,7 +280,13 @@ impl Platform {
                     ("public", Json::from(public)),
                 ])
             })
-            .collect();
+            .collect()
+    }
+
+    /// The JSON snapshot behind `/api/status`.
+    pub(crate) fn status(&mut self) -> Json {
+        let dtcs = self.dtc_json();
+        let (kv, slots) = (self.per_json(), self.keys_json());
         let nodes: Vec<Json> = self
             .nodes
             .iter()
@@ -323,6 +346,12 @@ impl Platform {
             (
                 "canids",
                 self.canids.as_ref().map_or(Json::Null, CanIdsDemo::json),
+            ),
+            (
+                "canreplay",
+                self.canreplay
+                    .as_ref()
+                    .map_or(Json::Null, CanReplayDemo::json),
             ),
         ])
     }
@@ -412,6 +441,14 @@ impl Platform {
         ))
     }
 
+    /// Plays a recorded capture through the pre-trained model, or stops with `None`.
+    fn can_replay(&self, name: Option<&str>) -> Result<String, String> {
+        self.canreplay
+            .as_ref()
+            .ok_or("the recorded-traffic replay is not running")?
+            .play(name)
+    }
+
     fn act(&mut self, req: &Request) -> Result<String, String> {
         let p = |name: &str| {
             req.query_param(name)
@@ -441,6 +478,8 @@ impl Platform {
             "/api/fw/probe" => self.security.probe(&p("kind")?),
             "/api/fw/state" => self.security.set_state(&p("state")?),
             "/api/canids/attack" => self.can_attack(&p("kind")?),
+            "/api/canreplay/play" => self.can_replay(Some(&p("name")?)),
+            "/api/canreplay/stop" => self.can_replay(None),
             "/api/rds/corrupt" => {
                 self.rds
                     .as_ref()
@@ -543,6 +582,7 @@ mod tests {
     use ap_core::ManualClock;
 
     use super::*;
+    use std::fmt::Write as _;
 
     fn platform(tag: &str) -> (Platform, Arc<ManualClock>, Arc<MemorySink>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("ap-dash-{tag}-{}", std::process::id()));
@@ -794,6 +834,88 @@ mod tests {
         let rds = p.status().get("rds").unwrap().clone();
         assert_eq!(rds.get("errors").unwrap().as_u64(), Some(1));
         assert!(rds.get("frames").unwrap().as_u64().unwrap() >= 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recorded_traffic_replay_reports_to_idsm() {
+        let (mut p, clock, sink, dir) = platform("canreplay");
+        // A short labelled capture with a gear spoofing burst, as the ROAD excerpts are stored.
+        let caps = dir.join("captures");
+        std::fs::create_dir_all(&caps).unwrap();
+        let mut sim = ap_canids::Simulator::new(3);
+        let mut csv = String::new();
+        for t in 0..30 {
+            #[allow(clippy::cast_precision_loss)]
+            let until = f64::from(t) * 0.1;
+            if t == 12 {
+                sim.start_attack(ap_canids::Attack::GearSpoofing);
+            }
+            for f in sim.run_until(until) {
+                let bytes: Vec<String> = f
+                    .frame
+                    .data
+                    .iter()
+                    .take(usize::from(f.frame.dlc))
+                    .map(|b| format!("{b:02X}"))
+                    .collect();
+                let _ = writeln!(
+                    csv,
+                    "{:.6},{:03X},{},{},{}",
+                    f.frame.time,
+                    f.frame.id,
+                    f.frame.dlc,
+                    bytes.join(","),
+                    if f.attack == Some(true) { 'T' } else { 'R' }
+                );
+            }
+        }
+        std::fs::write(caps.join("road_fabrication_gear.csv"), csv).unwrap();
+        let model = dir.join("model.json");
+        std::fs::write(&model, ap_canids::DEMO_MODEL).unwrap();
+        p.start_canreplay(&model, &caps).unwrap();
+        let replay = p.status().get("canreplay").unwrap().clone();
+        assert_eq!(replay.get("captures").unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(replay.get("playing").unwrap().as_bool(), Some(false));
+        assert_eq!(post(&mut p, "/api/canreplay/play?name=nope", "").0, 400);
+        assert!(
+            post(&mut p, "/api/canreplay/play?name=road_fabrication_gear", "")
+                .1
+                .contains("replaying fabrication: gear")
+        );
+        let mut seen = false;
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_millis(50));
+            clock.advance(Duration::from_millis(100));
+            p.tick();
+            let idsm = p.status().get("idsm").unwrap().clone();
+            if idsm
+                .get("events")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| {
+                    e.get("name").unwrap().as_str() == Some("CAN_ANOMALY")
+                        && e.get("context")
+                            .unwrap()
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("recorded traffic")
+                })
+            {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the replayed spoofing burst was reported to IdsM");
+        let replay = p.status().get("canreplay").unwrap().clone();
+        assert!(replay.get("hits").unwrap().as_u64().unwrap() > 0);
+        assert!(
+            sink.records()
+                .iter()
+                .any(|r| r.message.contains("CAN replay"))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

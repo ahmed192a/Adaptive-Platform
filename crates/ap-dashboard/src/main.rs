@@ -8,16 +8,21 @@
 //!
 //! ```text
 //! ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET]
-//!              [--canids-model FILE]   (default 127.0.0.1:8080; the CAN IDS uses its bundled model)
+//!              [--canids-model FILE] [--replay-model FILE] [--replay-dir DIR]
 //! ```
+//!
+//! The console binds to 127.0.0.1:8080 by default. The CAN IDS card watches a simulated bus with
+//! the bundled model; the recorded-traffic card replays the labelled ROAD excerpts of
+//! `crates/ap-canids/data/road` through `crates/ap-canids/models/road-tiny.json` when both exist.
 
 mod canids;
+mod canreplay;
 mod platform;
 mod rds;
 mod security;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -113,6 +118,10 @@ fn main() -> ExitCode {
         None,
     );
     let mut canids_model: Option<PathBuf> = None;
+    // The recorded ROAD excerpts and the model pre-trained on ROAD, from the source tree by default.
+    let canids_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ap-canids");
+    let mut replay_model = canids_dir.join("models/road-tiny.json");
+    let mut replay_dir = canids_dir.join("data/road");
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match (a.as_str(), args.next()) {
@@ -122,9 +131,11 @@ fn main() -> ExitCode {
             ("--ucm", Some(v)) => ucm = Some(PathBuf::from(v)),
             ("--phm", Some(v)) => phm = Some(PathBuf::from(v)),
             ("--canids-model", Some(v)) => canids_model = Some(PathBuf::from(v)),
+            ("--replay-model", Some(v)) => replay_model = PathBuf::from(v),
+            ("--replay-dir", Some(v)) => replay_dir = PathBuf::from(v),
             _ => {
                 eprintln!(
-                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET] [--canids-model FILE]"
+                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET] [--canids-model FILE] [--replay-model FILE] [--replay-dir DIR]"
                 );
                 return ExitCode::from(2);
             }
@@ -150,6 +161,11 @@ fn main() -> ExitCode {
                 log.warn(format_args!(
                     "CAN intrusion detection demo not started: {e}"
                 ));
+            }
+            if replay_model.exists() && replay_dir.exists() {
+                if let Err(e) = p.start_canreplay(&replay_model, &replay_dir) {
+                    log.warn(format_args!("recorded CAN traffic replay not started: {e}"));
+                }
             }
             if let Some(Err(e)) = ap_exec::control::report_running() {
                 log.warn(format_args!("cannot report Running: {e}"));
