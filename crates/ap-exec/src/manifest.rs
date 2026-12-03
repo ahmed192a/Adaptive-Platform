@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use ap_core::json::{Json, JsonError};
 
@@ -23,6 +24,8 @@ pub enum ManifestError {
         /// The undeclared mode.
         mode: String,
     },
+    /// A value is out of range or inconsistent.
+    Invalid(String),
 }
 
 impl fmt::Display for ManifestError {
@@ -38,6 +41,7 @@ impl fmt::Display for ManifestError {
             } => {
                 write!(f, "function group `{function_group}` has no mode `{mode}`")
             }
+            Self::Invalid(why) => f.write_str(why),
         }
     }
 }
@@ -113,6 +117,62 @@ pub struct StartupConfig {
     pub dependencies: Vec<Dependency>,
 }
 
+/// Linux scheduling policies (`chrt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulingPolicy {
+    /// `SCHED_OTHER`, the default time-sharing policy.
+    Other,
+    /// `SCHED_FIFO` real-time.
+    Fifo,
+    /// `SCHED_RR` real-time.
+    RoundRobin,
+    /// `SCHED_BATCH`.
+    Batch,
+    /// `SCHED_IDLE`.
+    Idle,
+}
+
+/// A scheduling policy and its priority (1-99 for the real-time policies, 0 otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scheduling {
+    /// The policy.
+    pub policy: SchedulingPolicy,
+    /// The static priority.
+    pub priority: u8,
+}
+
+/// Resources granted to a process (`Resources` in the manifest).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Nice value, -20 to 19.
+    pub nice: Option<i8>,
+    /// CPUs the process may run on (empty: all).
+    pub cpu_affinity: Vec<u16>,
+    /// Scheduling policy and priority.
+    pub scheduling: Option<Scheduling>,
+    /// Memory limit in bytes (cgroup `memory.max`, or the address-space limit without cgroups).
+    pub memory_limit: Option<u64>,
+    /// CPU time in percent of one CPU (cgroup `cpu.max`).
+    pub cpu_quota_percent: Option<u32>,
+}
+
+impl ResourceLimits {
+    /// Whether any limit is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Restarts execution management performs on its own before it reports an execution error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// Restarts allowed within `window`.
+    pub attempts: u32,
+    /// Window over which restarts are counted.
+    pub window: Duration,
+}
+
 /// A process and the configurations under which it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
@@ -125,6 +185,16 @@ pub struct ProcessSpec {
     pub executable: Option<String>,
     /// Command-line arguments.
     pub arguments: Vec<String>,
+    /// Time the process has to report `Running` through its execution client; `None`: it counts
+    /// as running once started.
+    pub startup_timeout: Option<Duration>,
+    /// Time the process has to exit after `SIGTERM` before it is killed; `None`: the manager's
+    /// default.
+    pub termination_timeout: Option<Duration>,
+    /// Restarts after abnormal termination.
+    pub restart: RestartPolicy,
+    /// Resource limits.
+    pub resources: ResourceLimits,
 }
 
 impl ProcessSpec {
@@ -136,8 +206,128 @@ impl ProcessSpec {
             configs: Vec::new(),
             executable: None,
             arguments: Vec::new(),
+            startup_timeout: None,
+            termination_timeout: None,
+            restart: RestartPolicy::default(),
+            resources: ResourceLimits::default(),
         }
     }
+}
+
+fn invalid(process: &str, why: impl fmt::Display) -> ManifestError {
+    ManifestError::Invalid(format!("process `{process}`: {why}"))
+}
+
+fn optional_u64(j: &Json, key: &'static str, process: &str) -> Result<Option<u64>, ManifestError> {
+    j.get(key)
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| invalid(process, format!("`{key}` must be a non-negative integer")))
+        })
+        .transpose()
+}
+
+fn optional_ms(
+    j: &Json,
+    key: &'static str,
+    process: &str,
+) -> Result<Option<Duration>, ManifestError> {
+    Ok(optional_u64(j, key, process)?.map(Duration::from_millis))
+}
+
+fn restart_policy(p: &Json, process: &str) -> Result<RestartPolicy, ManifestError> {
+    let Some(r) = p.get("Restart") else {
+        return Ok(RestartPolicy::default());
+    };
+    let attempts = optional_u64(r, "Attempts", process)?.unwrap_or(1);
+    Ok(RestartPolicy {
+        attempts: u32::try_from(attempts)
+            .map_err(|_| invalid(process, "`Attempts` is too large"))?,
+        window: optional_ms(r, "Window_ms", process)?.unwrap_or(Duration::from_secs(60)),
+    })
+}
+
+fn resources(p: &Json, process: &str) -> Result<ResourceLimits, ManifestError> {
+    let Some(r) = p.get("Resources") else {
+        return Ok(ResourceLimits::default());
+    };
+    let mut limits = ResourceLimits::default();
+    if let Some(n) = r.get("Nice") {
+        let n = n
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (-20.0..=19.0).contains(n))
+            .ok_or_else(|| invalid(process, "`Nice` must be an integer from -20 to 19"))?;
+        // In range -20..=19 and integral, so the conversion is exact.
+        #[allow(clippy::cast_possible_truncation)]
+        let n = n as i8;
+        limits.nice = Some(n);
+    }
+    if let Some(cpus) = r.get("Cpu_affinity") {
+        let cpus = cpus
+            .as_array()
+            .ok_or_else(|| invalid(process, "`Cpu_affinity` must be an array"))?;
+        for c in cpus {
+            let c = c
+                .as_u64()
+                .and_then(|c| u16::try_from(c).ok())
+                .filter(|&c| c < 1024)
+                .ok_or_else(|| invalid(process, "CPU numbers must be from 0 to 1023"))?;
+            limits.cpu_affinity.push(c);
+        }
+        if limits.cpu_affinity.is_empty() {
+            return Err(invalid(
+                process,
+                "`Cpu_affinity` must list at least one CPU",
+            ));
+        }
+    }
+    if let Some(s) = r.get("Scheduling") {
+        let policy = match s.get("Policy").and_then(Json::as_str) {
+            Some("OTHER") => SchedulingPolicy::Other,
+            Some("FIFO") => SchedulingPolicy::Fifo,
+            Some("RR") => SchedulingPolicy::RoundRobin,
+            Some("BATCH") => SchedulingPolicy::Batch,
+            Some("IDLE") => SchedulingPolicy::Idle,
+            _ => {
+                return Err(invalid(
+                    process,
+                    "`Policy` must be OTHER, FIFO, RR, BATCH or IDLE",
+                ));
+            }
+        };
+        let priority = optional_u64(s, "Priority", process)?.unwrap_or(0);
+        let realtime = matches!(
+            policy,
+            SchedulingPolicy::Fifo | SchedulingPolicy::RoundRobin
+        );
+        let ok = if realtime {
+            (1..=99).contains(&priority)
+        } else {
+            priority == 0
+        };
+        if !ok {
+            return Err(invalid(
+                process,
+                "`Priority` must be 1-99 for FIFO and RR, 0 otherwise",
+            ));
+        }
+        limits.scheduling = Some(Scheduling {
+            policy,
+            priority: u8::try_from(priority).unwrap_or(0),
+        });
+    }
+    limits.memory_limit = optional_u64(r, "Memory_limit_bytes", process)?;
+    if limits.memory_limit == Some(0) {
+        return Err(invalid(process, "`Memory_limit_bytes` must not be 0"));
+    }
+    if let Some(q) = optional_u64(r, "Cpu_quota_percent", process)? {
+        let q = u32::try_from(q)
+            .ok()
+            .filter(|q| (1..=100_000).contains(q))
+            .ok_or_else(|| invalid(process, "`Cpu_quota_percent` must be from 1 to 100000"))?;
+        limits.cpu_quota_percent = Some(q);
+    }
+    Ok(limits)
 }
 
 /// The processes of a machine.
@@ -200,6 +390,10 @@ impl ExecutionManifest {
                     .collect::<Result<_, _>>()?,
             };
             processes.push(ProcessSpec {
+                startup_timeout: optional_ms(p, "Startup_timeout_ms", &name)?,
+                termination_timeout: optional_ms(p, "Termination_timeout_ms", &name)?,
+                restart: restart_policy(p, &name)?,
+                resources: resources(p, &name)?,
                 name,
                 configs,
                 executable,
@@ -297,6 +491,79 @@ pub(crate) mod tests {
             ExecutionManifest::parse(&bad),
             Err(ManifestError::Missing("Arguments"))
         );
+    }
+
+    #[test]
+    fn timeouts_restart_policy_and_resources() {
+        let with = EXEC.replace(
+            r#""Process_name": "SD","#,
+            r#""Process_name": "SD", "Startup_timeout_ms": 1500, "Termination_timeout_ms": 300,
+               "Restart": {"Attempts": 2, "Window_ms": 10000},
+               "Resources": {"Nice": -5, "Cpu_affinity": [0, 1],
+                             "Scheduling": {"Policy": "FIFO", "Priority": 20},
+                             "Memory_limit_bytes": 1048576, "Cpu_quota_percent": 50},"#,
+        );
+        let e = ExecutionManifest::parse(&with).unwrap();
+        let sd = &e.processes[0];
+        assert_eq!(sd.startup_timeout, Some(Duration::from_millis(1500)));
+        assert_eq!(sd.termination_timeout, Some(Duration::from_millis(300)));
+        assert_eq!(
+            sd.restart,
+            RestartPolicy {
+                attempts: 2,
+                window: Duration::from_secs(10)
+            }
+        );
+        assert_eq!(
+            sd.resources,
+            ResourceLimits {
+                nice: Some(-5),
+                cpu_affinity: vec![0, 1],
+                scheduling: Some(Scheduling {
+                    policy: SchedulingPolicy::Fifo,
+                    priority: 20
+                }),
+                memory_limit: Some(1 << 20),
+                cpu_quota_percent: Some(50),
+            }
+        );
+        let ota = &e.processes[1];
+        assert_eq!((ota.startup_timeout, ota.restart.attempts), (None, 0));
+        assert!(ota.resources.is_empty());
+
+        let restart_default = EXEC.replace(
+            r#""Process_name": "SD","#,
+            r#""Process_name": "SD", "Restart": {},"#,
+        );
+        let e = ExecutionManifest::parse(&restart_default).unwrap();
+        assert_eq!(e.processes[0].restart.attempts, 1);
+        assert_eq!(e.processes[0].restart.window, Duration::from_secs(60));
+
+        for bad in [
+            r#""Resources": {"Nice": 20}"#,
+            r#""Resources": {"Nice": 1.5}"#,
+            r#""Resources": {"Cpu_affinity": []}"#,
+            r#""Resources": {"Cpu_affinity": [5000]}"#,
+            r#""Resources": {"Scheduling": {"Policy": "FIFO"}}"#,
+            r#""Resources": {"Scheduling": {"Policy": "OTHER", "Priority": 3}}"#,
+            r#""Resources": {"Scheduling": {"Policy": "EDF"}}"#,
+            r#""Resources": {"Memory_limit_bytes": 0}"#,
+            r#""Resources": {"Cpu_quota_percent": 0}"#,
+            r#""Startup_timeout_ms": -1"#,
+            r#""Restart": {"Attempts": "many"}"#,
+        ] {
+            let text = EXEC.replace(
+                r#""Process_name": "SD","#,
+                &format!(r#""Process_name": "SD", {bad},"#),
+            );
+            assert!(
+                matches!(
+                    ExecutionManifest::parse(&text),
+                    Err(ManifestError::Invalid(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

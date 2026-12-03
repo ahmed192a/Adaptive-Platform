@@ -148,6 +148,35 @@ pub enum Outcome {
     Failed(String),
 }
 
+impl fmt::Display for RecoveryAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RestartProcesses => f.write_str("restart its processes"),
+            Self::RestartFunctionGroup => f.write_str("restart the function group"),
+            Self::SwitchTo(mode) => write!(f, "switch to {mode}"),
+            Self::RestartMachine => f.write_str("restart the machine"),
+            Self::Ignore => f.write_str("ignore"),
+        }
+    }
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Recovered {
+                function_group,
+                action,
+            } => write!(f, "recovered {function_group}: {action}"),
+            Self::Escalated {
+                function_group,
+                action,
+            } => write!(f, "recovery budget of {function_group} exhausted: {action}"),
+            Self::Skipped(why) => write!(f, "no recovery: {why}"),
+            Self::Failed(why) => write!(f, "recovery failed: {why}"),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct UpdateSession {
     /// Mode of each prepared group before it was switched off.
@@ -227,20 +256,22 @@ impl<C: StateControl> StateManager<C> {
     /// Handles an execution error reported by execution management.
     pub fn on_execution_error(&mut self, process: &str, function_group: &str) -> Outcome {
         let _ = process;
-        self.recover(function_group)
+        self.recover(function_group, false)
     }
 
-    /// Handles an expired supervision from platform health management.
+    /// Handles an expired supervision from platform health management. The supervised process
+    /// is still running (it hangs or misbehaves), so `RestartProcesses` restarts the whole
+    /// function group: requesting the current mode again would leave the process as it is.
     pub fn on_supervision_expired(&mut self, supervision: &str) -> Outcome {
         match self.supervisions.get(supervision).cloned() {
-            Some(fg) => self.recover(&fg),
+            Some(fg) => self.recover(&fg, true),
             None => Outcome::Skipped(format!(
                 "supervision `{supervision}` is not mapped to a function group"
             )),
         }
     }
 
-    fn recover(&mut self, fg: &str) -> Outcome {
+    fn recover(&mut self, fg: &str, process_alive: bool) -> Outcome {
         if self
             .session
             .as_ref()
@@ -264,11 +295,12 @@ impl<C: StateControl> StateManager<C> {
         } else if exhausted {
             self.policy.escalation.clone()
         } else {
-            self.policy
-                .actions
-                .get(fg)
-                .cloned()
-                .unwrap_or_else(|| self.policy.default.clone())
+            match self.policy.actions.get(fg).unwrap_or(&self.policy.default) {
+                RecoveryAction::RestartProcesses if process_alive => {
+                    RecoveryAction::RestartFunctionGroup
+                }
+                other => other.clone(),
+            }
         };
         if let Err(e) = self.apply(fg, &action) {
             return Outcome::Failed(e.to_string());
@@ -517,11 +549,18 @@ mod tests {
         sm.map_supervision("radar_alive", "FG_1");
         sm.request("FG_1", "on").unwrap();
         log(&em);
-        assert!(matches!(
+        assert_eq!(
             sm.on_supervision_expired("radar_alive"),
-            Outcome::Recovered { .. }
-        ));
-        assert_eq!(log(&em), ["FG_1/on"]);
+            Outcome::Recovered {
+                function_group: "FG_1".into(),
+                action: RecoveryAction::RestartFunctionGroup
+            }
+        );
+        assert_eq!(
+            log(&em),
+            ["FG_1/off", "FG_1/on"],
+            "the hanging process is restarted with its group"
+        );
         assert!(matches!(
             sm.on_supervision_expired("unknown"),
             Outcome::Skipped(_)

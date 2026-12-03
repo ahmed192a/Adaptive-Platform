@@ -36,6 +36,7 @@ pub(crate) struct Platform {
     last_sync: Duration,
     em_control: Option<PathBuf>,
     ucm: Option<PathBuf>,
+    phm_service: Option<PathBuf>,
 }
 
 fn nm_state(s: NmState) -> &'static str {
@@ -140,6 +141,7 @@ impl Platform {
             time,
             last_sync: Duration::ZERO,
             em_control,
+            phm_service: None,
             ucm,
         })
     }
@@ -181,18 +183,7 @@ impl Platform {
 
     /// The JSON snapshot behind `/api/status`.
     pub(crate) fn status(&mut self) -> Json {
-        let dtcs: Vec<Json> = self
-            .diag
-            .dtcs()
-            .matching(0xFF)
-            .map(|d| {
-                Json::object([
-                    ("code", Json::from(format!("{:06X}", d.code))),
-                    ("status", Json::from(format!("{:02X}", d.status))),
-                    ("occurrences", Json::from(u32::from(d.occurrences))),
-                ])
-            })
-            .collect();
+        let dtcs = self.dtc_json();
         let kv: Vec<Json> = self
             .kv
             .keys()
@@ -280,7 +271,41 @@ impl Platform {
             ),
             ("em", em),
             ("ucm", self.ucm_status()),
+            ("phm_daemon", self.phm_daemon_status()),
         ])
+    }
+
+    fn dtc_json(&mut self) -> Vec<Json> {
+        self.diag
+            .dtcs()
+            .matching(0xFF)
+            .map(|d| {
+                Json::object([
+                    ("code", Json::from(format!("{:06X}", d.code))),
+                    ("status", Json::from(format!("{:02X}", d.status))),
+                    ("occurrences", Json::from(u32::from(d.occurrences))),
+                ])
+            })
+            .collect()
+    }
+
+    /// Uses the health management daemon's service at `path` for the status page.
+    pub(crate) fn connect_phm(&mut self, path: PathBuf) {
+        self.phm_service = Some(path);
+    }
+
+    /// Entities supervised by the health management daemon, `null` when not connected.
+    fn phm_daemon_status(&self) -> Json {
+        let Some(path) = &self.phm_service else {
+            return Json::Null;
+        };
+        ap_phm::service::phm_service::Proxy::connect(&ap_com::transport::LocalAddr::Unix(
+            path.clone(),
+        ))
+        .and_then(|p| p.status())
+        .ok()
+        .and_then(|text| Json::parse(&text).ok())
+        .unwrap_or_else(|| Json::from("unreachable"))
     }
 
     fn ucm_status(&self) -> Json {

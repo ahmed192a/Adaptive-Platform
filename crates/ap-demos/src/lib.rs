@@ -47,6 +47,14 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Vec<(String, String)> {
     out
 }
 
+/// Reports `Running` to execution management when the process was started by it, and prints
+/// why not if that fails.
+pub fn report_running() {
+    if let Some(Err(e)) = ap_exec::control::report_running() {
+        eprintln!("cannot report Running to execution management: {e}");
+    }
+}
+
 /// The value of `--name`, if given.
 #[must_use]
 pub fn arg<'a>(args: &'a [(String, String)], name: &str) -> Option<&'a str> {

@@ -1,11 +1,12 @@
 //! The execution manager: function-group states drive process lifecycles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ap_core::{AutosarError, DomainId};
+use ap_core::{AutosarError, Clock, DomainId, SystemClock};
 
 use crate::manifest::{ExecutionManifest, MachineManifest, ManifestError, ProcessSpec};
 
@@ -48,6 +49,8 @@ pub enum ExecError {
         /// The undeclared mode.
         mode: String,
     },
+    /// The process is not running.
+    UnknownProcess(String),
 }
 
 impl fmt::Display for ExecError {
@@ -64,6 +67,7 @@ impl fmt::Display for ExecError {
                     "`{mode}` is not a mode of function group `{function_group}`"
                 )
             }
+            Self::UnknownProcess(p) => write!(f, "process `{p}` is not running"),
         }
     }
 }
@@ -90,6 +94,7 @@ impl AutosarError for ExecError {
             Self::Manifest(_) => 1,
             Self::UnknownFunctionGroup(_) => 2,
             Self::InvalidState { .. } => 3,
+            Self::UnknownProcess(_) => 4,
         }
     }
 }
@@ -120,14 +125,44 @@ pub enum ExecutionEvent {
         process: String,
         /// The function group the process was started for.
         function_group: String,
-        /// Exit code, if there was one (`None` when killed by a signal).
+        /// Exit code, if there was one (`None` when killed by a signal or after a start-up
+        /// timeout).
         code: Option<i32>,
     },
+    /// A process did not report `Running` within its start-up timeout and was terminated. A
+    /// [`Restarted`](Self::Restarted) or [`ExecutionError`](Self::ExecutionError) follows.
+    StartupTimeout {
+        /// Process name.
+        process: String,
+        /// The function group it was started for.
+        function_group: String,
+    },
+    /// A process that ended abnormally was started again under its restart policy.
+    Restarted {
+        /// Process name.
+        process: String,
+        /// Restarts within the policy's window, this one included.
+        attempt: u32,
+        /// Exit code of the ended instance, if there was one.
+        code: Option<i32>,
+    },
+}
+
+/// Execution state of a running process (`ara::exec::ExecutionState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionState {
+    /// Started, has not reported `Running` yet.
+    Starting,
+    /// Running.
+    Running,
 }
 
 struct Running<H> {
     handle: H,
     function_group: String,
+    /// The start-up deadline while the process has not reported `Running`; `None` once it has,
+    /// or from the start when it has no start-up timeout.
+    starting: Option<Duration>,
 }
 
 /// Starts and stops processes as function-group states change.
@@ -138,6 +173,8 @@ pub struct ExecutionManager<L: ProcessLauncher> {
     states: BTreeMap<String, String>,
     running: BTreeMap<String, Running<L::Handle>>,
     grace: Duration,
+    clock: Arc<dyn Clock>,
+    restarts: BTreeMap<String, VecDeque<Duration>>,
 }
 
 impl<L: ProcessLauncher> ExecutionManager<L> {
@@ -170,7 +207,68 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
             states,
             running: BTreeMap::new(),
             grace: Duration::from_secs(2),
+            clock: Arc::new(SystemClock::new()),
+            restarts: BTreeMap::new(),
         })
+    }
+
+    /// Uses `clock` for start-up timeouts and restart windows (the system clock by default).
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    /// The execution state of a running process.
+    #[must_use]
+    pub fn execution_state(&self, process: &str) -> Option<ExecutionState> {
+        self.running.get(process).map(|r| {
+            if r.starting.is_some() {
+                ExecutionState::Starting
+            } else {
+                ExecutionState::Running
+            }
+        })
+    }
+
+    /// Records that `process` reported `Running` (`ReportExecutionState(kRunning)`).
+    pub fn report_running(&mut self, process: &str) -> Result<(), ExecError> {
+        let r = self
+            .running
+            .get_mut(process)
+            .ok_or_else(|| ExecError::UnknownProcess(process.to_owned()))?;
+        r.starting = None;
+        Ok(())
+    }
+
+    fn spec(&self, name: &str) -> Option<&ProcessSpec> {
+        self.processes.iter().find(|p| p.name == name)
+    }
+
+    fn grace_for(&self, name: &str) -> Duration {
+        self.spec(name)
+            .and_then(|s| s.termination_timeout)
+            .unwrap_or(self.grace)
+    }
+
+    /// Launches `name` for `function_group` and books it as running.
+    fn start(&mut self, name: &str, function_group: &str) -> io::Result<()> {
+        let spec = self
+            .processes
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in the manifest"))?;
+        let handle = self.launcher.launch(spec)?;
+        let starting = spec
+            .startup_timeout
+            .map(|t| self.clock.now().saturating_add(t));
+        self.running.insert(
+            name.to_owned(),
+            Running {
+                handle,
+                function_group: function_group.to_owned(),
+                starting,
+            },
+        );
+        Ok(())
     }
 
     /// How long processes get to terminate gracefully before being killed.
@@ -255,7 +353,7 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
             if group.is_none() {
                 if let Some(mut r) = self.running.remove(name) {
                     // A process that cannot be stopped cleanly is still gone from our books.
-                    let _ = r.handle.terminate(self.grace);
+                    let _ = r.handle.terminate(self.grace_for(name));
                     t.stopped.push(name.clone());
                 }
             }
@@ -265,35 +363,29 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
             if self.running.contains_key(name) {
                 continue;
             }
-            let Some(spec) = self.processes.iter().find(|p| p.name == *name) else {
-                continue;
-            };
-            match self.launcher.launch(spec) {
-                Ok(handle) => {
-                    self.running.insert(
-                        name.clone(),
-                        Running {
-                            handle,
-                            function_group: group.clone(),
-                        },
-                    );
-                    t.started.push(name.clone());
-                }
+            match self.start(name, group) {
+                Ok(()) => t.started.push(name.clone()),
                 Err(e) => t.failed.push((name.clone(), e.to_string())),
             }
         }
         t
     }
 
-    /// Notices processes that ended on their own. Call regularly.
+    /// Notices processes that ended on their own and start-up timeouts, restarting processes
+    /// whose restart policy allows it. Call regularly.
     pub fn poll(&mut self) -> Vec<ExecutionEvent> {
-        let mut gone = Vec::new();
+        let now = self.clock.now();
+        let mut ended = Vec::new();
+        let mut late = Vec::new();
         for (name, r) in &mut self.running {
             match r.handle.try_wait() {
-                Ok(Some(exit)) => gone.push((name.clone(), exit)),
+                Ok(Some(exit)) => ended.push((name.clone(), exit)),
+                Ok(None) if r.starting.is_some_and(|deadline| now >= deadline) => {
+                    late.push(name.clone());
+                }
                 Ok(None) => {}
                 // The handle is unusable; treat it as an abnormal end.
-                Err(_) => gone.push((
+                Err(_) => ended.push((
                     name.clone(),
                     ExitInfo {
                         code: None,
@@ -302,20 +394,63 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
                 )),
             }
         }
-        gone.into_iter()
-            .filter_map(|(name, exit)| {
-                let r = self.running.remove(&name)?;
-                Some(if exit.success {
-                    ExecutionEvent::ProcessExited { process: name }
-                } else {
-                    ExecutionEvent::ExecutionError {
-                        process: name,
-                        function_group: r.function_group,
-                        code: exit.code,
-                    }
-                })
-            })
-            .collect()
+        let mut events = Vec::new();
+        for name in late {
+            let grace = self.grace_for(&name);
+            let Some(mut r) = self.running.remove(&name) else {
+                continue;
+            };
+            let _ = r.handle.terminate(grace);
+            events.push(ExecutionEvent::StartupTimeout {
+                process: name.clone(),
+                function_group: r.function_group.clone(),
+            });
+            events.push(self.failed(name, r.function_group, None, now));
+        }
+        for (name, exit) in ended {
+            let Some(r) = self.running.remove(&name) else {
+                continue;
+            };
+            events.push(if exit.success {
+                ExecutionEvent::ProcessExited { process: name }
+            } else {
+                self.failed(name, r.function_group, exit.code, now)
+            });
+        }
+        events
+    }
+
+    /// Restarts an abnormally ended process if its policy allows, else reports the error.
+    fn failed(
+        &mut self,
+        name: String,
+        function_group: String,
+        code: Option<i32>,
+        now: Duration,
+    ) -> ExecutionEvent {
+        let policy = self.spec(&name).map(|s| s.restart).unwrap_or_default();
+        let history = self.restarts.entry(name.clone()).or_default();
+        while history
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= policy.window)
+        {
+            history.pop_front();
+        }
+        let budget_left = history.len() < policy.attempts as usize;
+        if budget_left && self.start(&name, &function_group).is_ok() {
+            let history = self.restarts.entry(name.clone()).or_default();
+            history.push_back(now);
+            return ExecutionEvent::Restarted {
+                process: name,
+                attempt: u32::try_from(history.len()).unwrap_or(u32::MAX),
+                code,
+            };
+        }
+        ExecutionEvent::ExecutionError {
+            process: name,
+            function_group,
+            code,
+        }
     }
 
     /// Stops every process (reverse startup order) and returns their names.
@@ -323,7 +458,9 @@ impl<L: ProcessLauncher> ExecutionManager<L> {
         let mut stopped = Vec::new();
         for spec in self.processes.iter().rev() {
             if let Some(mut r) = self.running.remove(&spec.name) {
-                let _ = r.handle.terminate(self.grace);
+                let _ = r
+                    .handle
+                    .terminate(spec.termination_timeout.unwrap_or(self.grace));
                 stopped.push(spec.name.clone());
             }
         }
@@ -345,6 +482,7 @@ mod tests {
         exits: BTreeMap<String, Option<ExitInfo>>,
         log: Vec<String>,
         refuse: Vec<String>,
+        graces: Vec<(String, Duration)>,
     }
 
     struct FakeHandle {
@@ -356,9 +494,10 @@ mod tests {
         fn try_wait(&mut self) -> io::Result<Option<ExitInfo>> {
             Ok(self.world.borrow().exits.get(&self.name).copied().flatten())
         }
-        fn terminate(&mut self, _grace: Duration) -> io::Result<ExitInfo> {
+        fn terminate(&mut self, grace: Duration) -> io::Result<ExitInfo> {
             let mut w = self.world.borrow_mut();
             w.log.push(format!("stop {}", self.name));
+            w.graces.push((self.name.clone(), grace));
             w.exits.remove(&self.name);
             Ok(ExitInfo {
                 code: Some(0),
@@ -390,14 +529,36 @@ mod tests {
     }
 
     fn manager() -> (ExecutionManager<FakeLauncher>, Rc<RefCell<World>>) {
+        manager_with(EXEC)
+    }
+
+    fn manager_with(exec: &str) -> (ExecutionManager<FakeLauncher>, Rc<RefCell<World>>) {
         let world = Rc::new(RefCell::new(World::default()));
         let em = ExecutionManager::new(
             MachineManifest::parse(MACHINE).unwrap(),
-            ExecutionManifest::parse(EXEC).unwrap(),
+            ExecutionManifest::parse(exec).unwrap(),
             FakeLauncher(Rc::clone(&world)),
         )
         .unwrap();
         (em, world)
+    }
+
+    fn crash(world: &Rc<RefCell<World>>, name: &str, code: i32) {
+        world.borrow_mut().exits.insert(
+            name.into(),
+            Some(ExitInfo {
+                code: Some(code),
+                success: false,
+            }),
+        );
+    }
+
+    /// `SD` with extra manifest members.
+    fn sd_with(members: &str) -> String {
+        EXEC.replace(
+            r#""Process_name": "SD","#,
+            &format!(r#""Process_name": "SD", {members},"#),
+        )
     }
 
     #[test]
@@ -511,6 +672,94 @@ mod tests {
         );
         assert!(em.running().is_empty());
         assert!(em.poll().is_empty());
+    }
+
+    #[test]
+    fn startup_timeout_needs_a_running_report() {
+        let (mut em, world) = manager_with(&sd_with(r#""Startup_timeout_ms": 500"#));
+        let clock = Arc::new(ap_core::ManualClock::new());
+        em.set_clock(clock.clone());
+        em.set_state("MachineFG", "Running").unwrap();
+        assert_eq!(em.execution_state("SD"), Some(ExecutionState::Starting));
+        clock.advance(Duration::from_millis(400));
+        assert!(em.poll().is_empty());
+        em.report_running("SD").unwrap();
+        assert_eq!(em.execution_state("SD"), Some(ExecutionState::Running));
+        clock.advance(Duration::from_secs(5));
+        assert!(em.poll().is_empty(), "a reported process never times out");
+        assert!(matches!(
+            em.report_running("ota"),
+            Err(ExecError::UnknownProcess(_))
+        ));
+
+        // Started again without reporting: terminated after the timeout.
+        em.set_state("MachineFG", "off").unwrap();
+        em.set_state("MachineFG", "Running").unwrap();
+        clock.advance(Duration::from_millis(500));
+        assert_eq!(
+            em.poll(),
+            [
+                ExecutionEvent::StartupTimeout {
+                    process: "SD".into(),
+                    function_group: "MachineFG".into()
+                },
+                ExecutionEvent::ExecutionError {
+                    process: "SD".into(),
+                    function_group: "MachineFG".into(),
+                    code: None
+                },
+            ]
+        );
+        assert!(em.running().is_empty());
+        assert_eq!(
+            world.borrow().log.last().map(String::as_str),
+            Some("stop SD")
+        );
+    }
+
+    #[test]
+    fn restart_policy_restarts_within_its_budget() {
+        let (mut em, world) = manager_with(&sd_with(
+            r#""Restart": {"Attempts": 2, "Window_ms": 10000}, "Termination_timeout_ms": 250"#,
+        ));
+        let clock = Arc::new(ap_core::ManualClock::new());
+        em.set_clock(clock.clone());
+        em.set_state("MachineFG", "Running").unwrap();
+        for attempt in 1..=2 {
+            crash(&world, "SD", 1);
+            assert_eq!(
+                em.poll(),
+                [ExecutionEvent::Restarted {
+                    process: "SD".into(),
+                    attempt,
+                    code: Some(1)
+                }]
+            );
+            assert_eq!(em.running(), ["SD"]);
+            clock.advance(Duration::from_secs(1));
+        }
+        crash(&world, "SD", 1);
+        assert!(matches!(
+            em.poll().as_slice(),
+            [ExecutionEvent::ExecutionError { .. }]
+        ));
+        assert!(em.running().is_empty(), "the budget is spent");
+
+        // The window slides: after 10 s the budget is back.
+        clock.advance(Duration::from_secs(10));
+        em.set_state("MachineFG", "Starting-up").unwrap();
+        crash(&world, "SD", 2);
+        assert!(matches!(
+            em.poll().as_slice(),
+            [ExecutionEvent::Restarted { attempt: 1, .. }]
+        ));
+
+        em.set_state("MachineFG", "off").unwrap();
+        assert_eq!(
+            world.borrow().graces.last(),
+            Some(&("SD".to_owned(), Duration::from_millis(250))),
+            "the process's termination timeout is used"
+        );
     }
 
     #[test]

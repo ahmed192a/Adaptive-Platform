@@ -99,6 +99,9 @@ fn serve<H: UpdateHooks + 'static>(args: &Args, hooks: H, log: &Logger) -> Resul
         "package management offered at {:?}",
         skeleton.local_addr()
     ));
+    if let Some(Err(e)) = ap_exec::control::report_running() {
+        log.warn(format_args!("cannot report Running: {e}"));
+    }
     loop {
         thread::sleep(Duration::from_secs(3600));
     }

@@ -28,6 +28,9 @@ ap_com::service! {
             7 => fn set_state(group: String, mode: String) -> ();
             /// Reads the mode of a function group.
             8 => fn get_state(group: String) -> String;
+            /// Platform health management reports that `supervision` of a process in `group`
+            /// expired; returns what recovery did.
+            9 => fn supervision_expired(supervision: String, group: String) -> String;
         }
         events {}
     }
@@ -77,6 +80,16 @@ impl<C: StateControl + 'static> sm_service::Service for SmProvider<C> {
     fn get_state(&mut self, group: String) -> Result<String, ReturnCode> {
         self.with(|sm| sm.state(&group))
     }
+    fn supervision_expired(
+        &mut self,
+        supervision: String,
+        group: String,
+    ) -> Result<String, ReturnCode> {
+        self.with(|sm| {
+            sm.map_supervision(&supervision, &group);
+            Ok(sm.on_supervision_expired(&supervision).to_string())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +135,11 @@ mod tests {
         assert_eq!(proxy.get_state("FG_1".into()).unwrap(), "off");
         proxy.stop_update_session().unwrap();
         assert_eq!(proxy.get_state("FG_1".into()).unwrap(), "on");
+        assert_eq!(
+            proxy
+                .supervision_expired("worker_alive".into(), "FG_1".into())
+                .unwrap(),
+            "recovered FG_1: restart the function group"
+        );
     }
 }

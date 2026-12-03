@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ap-com.workspace = true
 ap-core.workspace = true
+ap-exec.workspace = true
+ap-log.workspace = true
+ap-sm.workspace = true
 
 [lints]
 workspace = true

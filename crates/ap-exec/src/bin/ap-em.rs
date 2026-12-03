@@ -5,13 +5,15 @@
 //! * standard input, one `FunctionGroup/mode` per line (handy from a shell or a FIFO);
 //! * the control socket given with `--control` (see `ap_exec::control`), used by `ap-sm`.
 //!
-//! With `--dlt 0.0.0.0:3490` its log is also served to DLT Viewer.
+//! With `--dlt 0.0.0.0:3490` its log is also served to DLT Viewer. With `--cgroup DIR` (a
+//! delegated cgroup v2 directory) memory and CPU quotas of the manifest are applied through
+//! cgroups; without it memory limits fall back to the address-space limit.
 //!
 //! It exits when `MachineFG` returns to `off` after having been started, or when standard input
 //! closes and no control socket is configured.
 //!
 //! ```text
-//! ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--dlt ADDR] [--autostart]
+//! ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--dlt ADDR] [--cgroup DIR] [--autostart]
 //! ```
 
 use std::io::{self, BufRead};
@@ -32,11 +34,11 @@ struct Args {
     manifests: Option<PathBuf>,
     control: Option<PathBuf>,
     dlt: Option<String>,
+    cgroup: Option<PathBuf>,
     autostart: bool,
 }
 
-const USAGE: &str =
-    "usage: ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--dlt ADDR] [--autostart]";
+const USAGE: &str = "usage: ap-em [--root DIR] [--manifests DIR] [--control SOCKET] [--dlt ADDR] [--cgroup DIR] [--autostart]";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -44,6 +46,7 @@ fn parse_args() -> Result<Args, String> {
         manifests: None,
         control: None,
         dlt: None,
+        cgroup: None,
         autostart: false,
     };
     let mut it = std::env::args().skip(1);
@@ -54,6 +57,7 @@ fn parse_args() -> Result<Args, String> {
             "--manifests" => args.manifests = Some(value("--manifests")?.into()),
             "--control" => args.control = Some(value("--control")?.into()),
             "--dlt" => args.dlt = Some(value("--dlt")?),
+            "--cgroup" => args.cgroup = Some(value("--cgroup")?.into()),
             "--autostart" => args.autostart = true,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
@@ -106,6 +110,13 @@ fn handle(em: &mut Em, log: &Logger, control: Option<&ControlServer>, request: R
             |m| Reply::State(m.to_owned()),
         ),
         Request::Running => Reply::Running(em.running().into_iter().map(str::to_owned).collect()),
+        Request::ReportRunning { process } => match em.report_running(&process) {
+            Ok(()) => {
+                log.info(format_args!("{process} reported Running"));
+                Reply::Ok
+            }
+            Err(e) => Reply::Err(e.to_string()),
+        },
         Request::Subscribe => Reply::Ok,
     }
 }
@@ -115,6 +126,26 @@ fn report_events(em: &mut Em, log: &Logger, control: Option<&ControlServer>) {
         match event {
             ExecutionEvent::ProcessExited { process } => {
                 log.info(format_args!("{process} exited on its own"));
+            }
+            ExecutionEvent::StartupTimeout {
+                process,
+                function_group,
+            } => {
+                log.error(format_args!(
+                    "{process} did not report Running in time in {function_group}; terminated"
+                ));
+            }
+            ExecutionEvent::Restarted {
+                process,
+                attempt,
+                code,
+            } => {
+                log.warn(format_args!(
+                    "{process} ended (code {code:?}); restarted under its restart policy (attempt {attempt})"
+                ));
+                if let Some(c) = control {
+                    c.broadcast(&Notification::Restarted { process, attempt });
+                }
             }
             ExecutionEvent::ExecutionError {
                 process,
@@ -156,8 +187,14 @@ fn run(args: &Args, log: &Logger) -> Result<(), String> {
         exec.id,
         exec.processes.len()
     ));
-    let mut em = ExecutionManager::new(machine, exec, OsLauncher::new(&args.root))
-        .map_err(|e| e.to_string())?;
+    let mut launcher = OsLauncher::new(&args.root);
+    if let Some(control) = &args.control {
+        launcher = launcher.with_control(control);
+    }
+    if let Some(cgroup) = &args.cgroup {
+        launcher = launcher.with_cgroup_root(cgroup);
+    }
+    let mut em = ExecutionManager::new(machine, exec, launcher).map_err(|e| e.to_string())?;
 
     let (tx, rx) = mpsc::channel::<Command>();
     let control = match &args.control {

@@ -18,10 +18,11 @@ pub mod manifest;
 pub mod os;
 
 pub use manager::{
-    ExecError, ExecutionEvent, ExecutionManager, ExitInfo, ProcessHandle, ProcessLauncher,
-    Transition,
+    ExecError, ExecutionEvent, ExecutionManager, ExecutionState, ExitInfo, ProcessHandle,
+    ProcessLauncher, Transition,
 };
 pub use manifest::{
-    Dependency, ExecutionManifest, MachineManifest, ManifestError, ProcessSpec, StartupConfig,
+    Dependency, ExecutionManifest, MachineManifest, ManifestError, ProcessSpec, ResourceLimits,
+    RestartPolicy, Scheduling, SchedulingPolicy, StartupConfig,
 };
 pub use os::OsLauncher;

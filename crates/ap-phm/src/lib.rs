@@ -11,6 +11,9 @@
 //! Expiry is latched until [`Supervisor::reset`] and triggers the recovery callback exactly once.
 //! Time comes from an injected [`Clock`], so every rule is testable without sleeping.
 //!
+//! [`platform`] supervises other processes: they report checkpoints to the `ap-phm` daemon, which
+//! forwards expired supervisions to state management.
+//!
 //! ```
 //! use std::{sync::Arc, time::Duration};
 //! use ap_core::ManualClock;
@@ -34,6 +37,9 @@
 //! phm.tick();
 //! assert_eq!(phm.status(alive), Some(Status::Expired));
 //! ```
+
+pub mod platform;
+pub mod service;
 
 use std::sync::Arc;
 use std::time::Duration;

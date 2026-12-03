@@ -11,6 +11,7 @@ repository.workspace = true
 ap-core.workspace = true
 ap-com.workspace = true
 ap-crypto.workspace = true
+ap-exec.workspace = true
 ap-log.workspace = true
 ap-per.workspace = true
 ap-sm.workspace = true

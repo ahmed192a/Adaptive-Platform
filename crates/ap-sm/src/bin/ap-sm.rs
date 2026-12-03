@@ -89,6 +89,7 @@ fn run(args: &Args, log: &Logger) -> Result<(), String> {
         None => None,
     };
 
+    report_running(log);
     while let Some(n) = notifications.next_notification() {
         match n {
             Notification::ExecutionError {
@@ -124,10 +125,22 @@ fn run(args: &Args, log: &Logger) -> Result<(), String> {
             } => {
                 log.debug(format_args!("{function_group} is now {mode}"));
             }
+            Notification::Restarted { process, attempt } => {
+                log.info(format_args!(
+                    "{process} was restarted by execution management (attempt {attempt})"
+                ));
+            }
         }
     }
     log.info(format_args!("execution management closed the connection"));
     Ok(())
+}
+
+/// Reports `Running` to execution management when started by it.
+fn report_running(log: &Logger) {
+    if let Some(Err(e)) = ap_exec::control::report_running() {
+        log.warn(format_args!("cannot report Running: {e}"));
+    }
 }
 
 fn main() -> ExitCode {

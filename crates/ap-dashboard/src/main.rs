@@ -7,7 +7,8 @@
 //! to loopback unless told otherwise.
 //!
 //! ```text
-//! ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET]   (default 127.0.0.1:8080)
+//! ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET]
+//!              (default 127.0.0.1:8080)
 //! ```
 
 mod platform;
@@ -67,6 +68,31 @@ fn follow_em(path: PathBuf, log: ap_log::Logger) {
                         } => {
                             log.info(format_args!("{function_group} is now {mode}"));
                         }
+                        Notification::Restarted { process, attempt } => log.warn(format_args!(
+                            "{process} restarted by execution management (attempt {attempt})"
+                        )),
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Copies expired supervisions reported by the health management daemon into the console log.
+fn follow_phm(path: PathBuf, log: ap_log::Logger) {
+    thread::spawn(move || {
+        loop {
+            let addr = ap_com::transport::LocalAddr::Unix(path.clone());
+            if let Ok(events) = ap_phm::service::phm_service::Proxy::connect(&addr)
+                .and_then(|p| p.expired().map(|e| (p, e)))
+            {
+                let (_proxy, events) = events;
+                loop {
+                    match events.recv_timeout(Duration::from_secs(3600)) {
+                        Ok(text) => log.error(format_args!("{text}")),
+                        Err(ap_com::ComError::Timeout) => {}
+                        Err(_) => break,
                     }
                 }
             }
@@ -76,9 +102,10 @@ fn follow_em(path: PathBuf, log: ap_log::Logger) {
 }
 
 fn main() -> ExitCode {
-    let (mut bind, mut data, mut em, mut ucm) = (
+    let (mut bind, mut data, mut em, mut ucm, mut phm) = (
         "127.0.0.1:8080".to_owned(),
         PathBuf::from("dashboard-data"),
+        None,
         None,
         None,
     );
@@ -89,9 +116,10 @@ fn main() -> ExitCode {
             ("--data", Some(v)) => data = v.into(),
             ("--em-control", Some(v)) => em = Some(PathBuf::from(v)),
             ("--ucm", Some(v)) => ucm = Some(PathBuf::from(v)),
+            ("--phm", Some(v)) => phm = Some(PathBuf::from(v)),
             _ => {
                 eprintln!(
-                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET]"
+                    "usage: ap-dashboard [--bind ADDR] [--data DIR] [--em-control SOCKET] [--ucm SOCKET] [--phm SOCKET]"
                 );
                 return ExitCode::from(2);
             }
@@ -102,8 +130,19 @@ fn main() -> ExitCode {
     if let Some(path) = em.clone() {
         follow_em(path, log.with_context("em"));
     }
+    if let Some(path) = phm.clone() {
+        follow_phm(path, log.with_context("phm"));
+    }
     let platform = match Platform::new(Arc::new(SystemClock::new()), log.clone(), &data, em, ucm) {
-        Ok(p) => Arc::new(Mutex::new(p)),
+        Ok(mut p) => {
+            if let Some(path) = phm {
+                p.connect_phm(path);
+            }
+            if let Some(Err(e)) = ap_exec::control::report_running() {
+                log.warn(format_args!("cannot report Running: {e}"));
+            }
+            Arc::new(Mutex::new(p))
+        }
         Err(e) => {
             eprintln!("cannot start the platform: {e}");
             return ExitCode::FAILURE;

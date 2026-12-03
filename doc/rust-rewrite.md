@@ -36,11 +36,11 @@ its function group, and shuts the machine down.
 | `ara::com` | `ap-com` | SOME/IP header, stream framing and payload serialization; SOME/IP-SD entries and options; TTL service registry; **TCP, UDP and Unix-socket transport** with concurrent calls and events, **SOME/IP-TP** segmentation over UDP, **fields** (getter, setter, notifier); **E2E profile 4**; **`service!` macro** generating typed proxies, skeletons and service traits; SD offers, find and eventgroup subscription over UDP with reboot detection. |
 | `ara::diag` | `ap-diag` | UDS server (0x10 0x11 0x14 0x19/01 02 06 0A 0x22 0x27 0x28 0x2C 0x2E 0x31 0x3E 0x85 0x87, sessions, S3, security lock-out); fault memory with operation cycles, confirmation, occurrence counters and **persistence through `ap-per`**; **DoIP** server, client and vehicle identification; **ISO-TP** (single, first, consecutive and flow-control frames, block size, STmin, wait frames, 32-bit lengths, functional addressing) over a UDP virtual CAN bus; `ap-diag-ecu`, `ap-uds-tester`. |
 | `ara::crypto` | `ap-crypto` | SHA-256/512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, **AES-128/192/256 (GCM, CTR, CBC)**, Ed25519, X25519, **ECDSA P-256** (RFC 6979), **RSA** (PKCS#1 v1.5 and PSS, key generation), **X.509** parsing and chain validation, OS random numbers, zeroizing secrets; key slots with usage policy (Ed25519, X25519, ECDSA, ChaCha20-Poly1305, AES-GCM, HMAC), persisted sealed and bound to slot name and policy. Checked against RFC and NIST vectors and OpenSSL-generated vectors and certificates. |
-| `ara::phm` | `ap-phm` | Alive, deadline and logical supervision; tolerance, latched expiry, recovery callback, global status. |
+| `ara::phm` | `ap-phm` | Alive, deadline and logical supervision; tolerance, latched expiry, recovery callback, global status; **`ap-phm` daemon** supervising other processes from the checkpoints they report (PHM manifest, supervised entities active between start and stop), forwarding expiries to state management and offering its status as a SOME/IP service. |
 | `ara::nm` | `ap-nm` | NM state machine, 8-byte PDU codec, UDP bus driver. |
 | `ara::tsync` | `ap-tsync` | Time base with slewing, stepping, leap and timeout flags, rate deviation. |
-| `ara::exec`, EM process | `ap-exec` | Machine and execution manifests (with optional `Executable` and `Arguments`), function-group state machine, process start/stop in dependency order, execution errors, **control socket** (`StateClient`); `ap-em`. |
-| `ara::sm`, SM process | `ap-sm` | Start-up, recovery policy with a restart budget and escalation, update sessions (`UpdateRequest`), SOME/IP service; `ap-sm`. |
+| `ara::exec`, EM process | `ap-exec` | Machine and execution manifests (with optional `Executable`, `Arguments`, start-up and termination timeouts, restart policy and resources), function-group state machine, process start/stop in dependency order, execution errors, **execution state reporting** (`report_running`, start-up timeouts), **restart policy** with a budget per window, **resource limits** (nice, CPU affinity, scheduling policy, cgroup v2 memory and CPU quotas or an address-space limit), **control socket** (`StateClient`); `ap-em`. |
+| `ara::sm`, SM process | `ap-sm` | Start-up, recovery policy with a restart budget and escalation (expired supervisions restart the whole function group, since the process still runs), update sessions (`UpdateRequest`), SOME/IP service; `ap-sm`. |
 | `ara::ucm`, UCM process | `ap-ucm` | Ed25519-signed package format, package manager state machine (transfer, process, activate, finish, rollback, cancel), A/B slots, automatic rollback after repeated failed starts, SOME/IP service, update hooks through state management; `ap-ucm`. |
 | OTA client, Cloud server | `ap-ota` | Package index, resumable download with size and SHA-256 checks, installation through UCM; `ap-ota`, `ap-cloud`. |
 | `ap_dashboard` | `ap-dashboard` | Web console: health, diagnostics, NM, time sync, persistency, key slots, function groups, live log over server-sent events. |
@@ -89,8 +89,8 @@ its function group, and shuts the machine down.
 | crypto | Hardware key storage (HSM/TPM), certificate revocation lists |
 | com | vsomeip interoperability tests, E2E profiles other than 4 |
 | diag | A `SocketCAN` interface (needs `libc`; the `CanInterface` trait is ready for it), services 0x2A and 0x86, snapshot records |
-| exec | Resource limits (scheduling, cgroups), restart policy in EM, start-up and termination timeouts, deterministic client |
-| phm | Checkpoints reported from other processes (each process supervises itself today) |
+| exec | Deterministic client (cyclic execution with deadlines) |
+| phm | Health channels, supervision of the platform processes themselves |
 | nm / tsync | CAN bus driver, partial networks, NM coordinator; gPTP, PTP hardware clock or NTP time providers |
 | log / per | DLT control messages (runtime log levels); storage redundancy beyond one backup, data migration on update |
 | new clusters | IDSM, firewall, raw data stream (also not started in C++) |

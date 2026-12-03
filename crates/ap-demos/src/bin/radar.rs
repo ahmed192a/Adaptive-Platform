@@ -82,6 +82,7 @@ fn main() -> ExitCode {
     let result = if let Some(path) = ap_demos::arg(&args, "serve") {
         radar::Skeleton::offer_unix(path, sensor).map(|s| {
             println!("sensor: offering radar service at {path}");
+            ap_demos::report_running();
             emit(&s, u32::MAX);
         })
     } else if let Some(path) = ap_demos::arg(&args, "client") {

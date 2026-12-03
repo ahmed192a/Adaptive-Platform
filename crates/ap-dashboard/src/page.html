@@ -57,7 +57,8 @@ async function uds() { $('udsout').textContent = await act('/api/diag', $('uds')
 async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').value)}&value=${encodeURIComponent($('pv').value)}`); }
 async function refresh() {
   const s = await (await fetch('/api/status')).json();
-  rows('phm', [['Global status', pill(s.phm.global)], ['Heartbeat supervision', pill(s.phm.heartbeat)], ['Reporting', s.phm.reporting ? 'yes' : 'no']]);
+  const remote = Array.isArray(s.phm_daemon) ? s.phm_daemon.flatMap(e => e.supervisions.map(x => [`${esc(e.entity)} · ${esc(x.name)} (ap-phm)`, e.active ? pill(x.status) : pill('inactive', '')])) : [];
+  rows('phm', [['Global status', pill(s.phm.global)], ['Heartbeat supervision', pill(s.phm.heartbeat)], ['Reporting', s.phm.reporting ? 'yes' : 'no'], ...remote]);
   rows('dtcs', s.diag.dtcs.map(d => [`DTC ${esc(d.code)}`, `status ${esc(d.status)} · seen in ${esc(d.occurrences)} cycle(s)`]));
   $('nm').innerHTML = s.nm.map((st, i) => `<tr><td>Node ${i + 1}</td><td>${esc(st)} <button onclick="act('/api/nm/request?node=${i + 1}')">request</button> <button onclick="act('/api/nm/release?node=${i + 1}')">release</button></td></tr>`).join('');
   const t = s.tsync.time ? new Date(s.tsync.time * 1000).toISOString() : '—';

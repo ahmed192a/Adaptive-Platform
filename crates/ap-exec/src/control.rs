@@ -7,10 +7,15 @@
 //! | `SET <fg> <mode>` | `OK` or `ERR <reason>` |
 //! | `GET <fg>` | `STATE <mode>` or `ERR <reason>` |
 //! | `RUNNING` | `RUNNING <p1> <p2> ...` |
+//! | `REPORT <process> running` | `OK` or `ERR <reason>` (the execution client of a process) |
 //! | `SUBSCRIBE` | `OK`, then a stream of notifications |
 //!
-//! Notifications are `ERROR <process> <fg> <code>` (code `-` when killed by a signal) and
-//! `STATE <fg> <mode>`. A connection that sent `SUBSCRIBE` only receives notifications.
+//! Notifications are `ERROR <process> <fg> <code>` (code `-` when killed by a signal),
+//! `RESTARTED <process> <attempt>` and `STATE <fg> <mode>`. A connection that sent `SUBSCRIBE`
+//! only receives notifications.
+//!
+//! Processes started by execution management find the socket and their name in the environment
+//! variables [`ENV_CONTROL`] and [`ENV_PROCESS`]; [`report_running`] uses them.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
@@ -20,6 +25,25 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
+
+/// Environment variable with the control socket path, set for every started process.
+pub const ENV_CONTROL: &str = "AP_EM_CONTROL";
+/// Environment variable with the process name from the execution manifest.
+pub const ENV_PROCESS: &str = "AP_PROCESS_NAME";
+
+/// Reports `Running` for this process (`ExecutionClient::ReportExecutionState(kRunning)`), using
+/// the environment set by execution management. `None` when the process was not started by an
+/// execution manager with a control socket.
+#[must_use]
+pub fn report_running() -> Option<Result<(), String>> {
+    let path = std::env::var_os(ENV_CONTROL)?;
+    let process = std::env::var(ENV_PROCESS).ok()?;
+    Some(
+        StateClient::connect(path)
+            .map_err(|e| e.to_string())
+            .and_then(|mut c| c.report_running(&process)),
+    )
+}
 
 /// A request to the execution manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +62,11 @@ pub enum Request {
     },
     /// List running processes.
     Running,
+    /// A process reports that it is running.
+    ReportRunning {
+        /// Process name.
+        process: String,
+    },
     /// Turn this connection into a notification stream.
     Subscribe,
 }
@@ -59,6 +88,9 @@ impl Request {
                 function_group: (*fg).into(),
             }),
             ["RUNNING"] => Ok(Self::Running),
+            ["REPORT", process, "running"] => Ok(Self::ReportRunning {
+                process: (*process).into(),
+            }),
             ["SUBSCRIBE"] => Ok(Self::Subscribe),
             _ => Err(format!("malformed request `{}`", line.trim())),
         }
@@ -76,6 +108,9 @@ impl Request {
                 format!("GET {function_group}\n")
             }
             Self::Running => "RUNNING\n".into(),
+            Self::ReportRunning { process } if is_token(process) => {
+                format!("REPORT {process} running\n")
+            }
             Self::Subscribe => "SUBSCRIBE\n".into(),
             _ => return Err("names must be non-empty and contain no whitespace".into()),
         })
@@ -131,6 +166,13 @@ pub enum Notification {
         /// Exit code, `None` when killed by a signal.
         code: Option<i32>,
     },
+    /// Execution management restarted a process under its restart policy.
+    Restarted {
+        /// Process name.
+        process: String,
+        /// Restarts within the policy's window, this one included.
+        attempt: u32,
+    },
     /// A function group changed mode.
     StateChanged {
         /// Function group.
@@ -157,6 +199,7 @@ impl fmt::Display for Notification {
             } => {
                 write!(f, "ERROR {process} {function_group} -")
             }
+            Self::Restarted { process, attempt } => write!(f, "RESTARTED {process} {attempt}"),
             Self::StateChanged {
                 function_group,
                 mode,
@@ -178,6 +221,10 @@ impl Notification {
                 } else {
                     Some(code.parse().ok()?)
                 },
+            }),
+            ["RESTARTED", p, attempt] => Some(Self::Restarted {
+                process: (*p).into(),
+                attempt: attempt.parse().ok()?,
             }),
             ["STATE", fg, mode] => Some(Self::StateChanged {
                 function_group: (*fg).into(),
@@ -342,6 +389,17 @@ impl StateClient {
         }
     }
 
+    /// Reports that `process` is running (normally through [`report_running`]).
+    pub fn report_running(&mut self, process: &str) -> Result<(), String> {
+        match self.roundtrip(&Request::ReportRunning {
+            process: process.into(),
+        })? {
+            Reply::Ok => Ok(()),
+            Reply::Err(e) => Err(e),
+            other => Err(format!("unexpected reply {other}")),
+        }
+    }
+
     /// Turns this connection into a notification stream.
     pub fn subscribe(mut self) -> Result<NotificationStream, String> {
         match self.roundtrip(&Request::Subscribe)? {
@@ -388,7 +446,13 @@ mod tests {
 
     #[test]
     fn parse_and_format_roundtrip() {
-        for line in ["SET FG_1 on", "GET MachineFG", "RUNNING", "SUBSCRIBE"] {
+        for line in [
+            "SET FG_1 on",
+            "GET MachineFG",
+            "RUNNING",
+            "REPORT radar running",
+            "SUBSCRIBE",
+        ] {
             let r = Request::parse(line).unwrap();
             assert_eq!(r.to_line().unwrap(), format!("{line}\n"));
         }
@@ -415,6 +479,10 @@ mod tests {
             Notification::StateChanged {
                 function_group: "FG_1".into(),
                 mode: "on".into(),
+            },
+            Notification::Restarted {
+                process: "radar".into(),
+                attempt: 2,
             },
         ] {
             assert_eq!(Notification::parse(&n.to_string()), Some(n));
@@ -444,6 +512,10 @@ mod tests {
                     }
                     Request::GetState { .. } => Reply::State(mode.clone()),
                     Request::Running => Reply::Running(vec!["SD".into()]),
+                    Request::ReportRunning { process } if process == "SD" => Reply::Ok,
+                    Request::ReportRunning { process } => {
+                        Reply::Err(format!("process `{process}` is not running"))
+                    }
                     Request::Subscribe => Reply::Ok,
                 };
                 if let Some(tx) = cmd.reply {
@@ -460,6 +532,8 @@ mod tests {
             Err("invalid mode".into())
         );
         assert_eq!(client.running().unwrap(), ["SD"]);
+        client.report_running("SD").unwrap();
+        assert!(client.report_running("ghost").is_err());
 
         let n = Notification::ExecutionError {
             process: "SD".into(),

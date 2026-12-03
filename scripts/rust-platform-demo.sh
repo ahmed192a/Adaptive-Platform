@@ -36,13 +36,25 @@ publish() {
 }
 publish 1.0.0
 
+cat > manifests/phm_manifest.json <<JSON
+{"Phm_manifest": {"Supervised_entities": [
+  {"Name": "supervised", "Function_group": "FG_2",
+   "Alive": [{"Name": "worker_alive", "Checkpoint": 1, "Cycle_ms": 500, "Min": 3, "Max": 8, "Tolerance": 1}]}
+]}}
+JSON
+
 cat > manifests/execution_manifest.json <<JSON
 {"Execution_manifest": {"Execution_manifest_id": "rust_platform", "Process": [
-  {"Process_name": "sm", "Executable": "$BIN/ap-sm",
+  {"Process_name": "sm", "Executable": "$BIN/ap-sm", "Startup_timeout_ms": 5000,
    "Arguments": ["--control", "em.sock", "--service", "sm.sock", "--no-startup"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Starting-up,Running"}]}]},
-  {"Process_name": "ucm", "Executable": "$BIN/ap-ucm",
+  {"Process_name": "phm", "Executable": "$BIN/ap-phm", "Startup_timeout_ms": 5000,
+   "Arguments": ["--manifest", "manifests/phm_manifest.json", "--socket", "phm.sock", "--sm", "sm.sock",
+                 "--service", "phm-svc.sock"],
+   "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
+     {"Function_group": "MachineFG", "Modes": "Running"}]}]},
+  {"Process_name": "ucm", "Executable": "$BIN/ap-ucm", "Startup_timeout_ms": 5000,
    "Arguments": ["--root", "ucm", "--trust", "$PUB", "--service", "ucm.sock", "--sm", "sm.sock"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
@@ -51,17 +63,21 @@ cat > manifests/execution_manifest.json <<JSON
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
   {"Process_name": "radar", "Executable": "$BIN/radar", "Arguments": ["--serve", "radar.sock"],
+   "Startup_timeout_ms": 3000, "Termination_timeout_ms": 1000,
+   "Restart": {"Attempts": 2, "Window_ms": 60000}, "Resources": {"Nice": 5, "Cpu_affinity": [0]},
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
   {"Process_name": "dashboard", "Executable": "$BIN/ap-dashboard",
-   "Arguments": ["--bind", "127.0.0.1:8080", "--data", "dashboard", "--em-control", "em.sock", "--ucm", "ucm.sock"],
+   "Arguments": ["--bind", "127.0.0.1:8080", "--data", "dashboard", "--em-control", "em.sock", "--ucm", "ucm.sock",
+                 "--phm", "phm-svc.sock"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}]}]},
   {"Process_name": "ota", "Executable": "$BIN/ap-ota",
    "Arguments": ["--server", "http://127.0.0.1:8888", "--ucm", "ucm.sock", "--cache", "ota-cache", "--interval", "2"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}, {"Function_group": "FG_1", "Modes": "on"}]}]},
-  {"Process_name": "supervised", "Executable": "$BIN/supervised-service", "Arguments": ["--fail-after", "15"],
+  {"Process_name": "supervised", "Executable": "$BIN/supervised-service",
+   "Arguments": ["--fail-after", "15", "--phm", "phm.sock"],
    "Mode_dependent_startup_configs": [{"FunctionGroupDependencies": [
      {"Function_group": "MachineFG", "Modes": "Running"}, {"Function_group": "FG_2", "Modes": "on"}]}]}
 ]}}
@@ -75,9 +91,16 @@ CLOUD=$!
 "$BIN/ap-em" --root "$RUN" --manifests manifests --control em.sock --autostart < /dev/null > em.log 2>&1 &
 EM=$!
 trap 'kill $CLOUD 2>/dev/null || true; kill $EM 2>/dev/null || true' EXIT
-for _ in $(seq 50); do [ -S ucm.sock ] && [ -S radar.sock ] && break; sleep 0.1; done
+for _ in $(seq 50); do [ -S ucm.sock ] && [ -S radar.sock ] && [ -S phm.sock ] && break; sleep 0.1; done
 sleep 0.5
 "$BIN/apctl" em running --control em.sock
+grep "reported Running" em.log | sed 's/^/  /'
+echo "radar runs with nice $(ps -o ni= -p "$(pgrep -f 'radar --serve' | head -1)" | tr -d ' ') on CPU $(taskset -cp "$(pgrep -f 'radar --serve' | head -1)" | sed 's/.*: //')"
+
+step "Execution management restarts a crashed process under its restart policy"
+pkill -KILL -f 'radar --serve'
+for _ in $(seq 30); do grep -q "radar ended" em.log && [ -S radar.sock ] && break; sleep 0.1; done
+grep "radar ended" em.log | sed 's/^/  /'
 
 step "Diagnostics: scripted UDS session over DoIP"
 "$BIN/ap-uds-tester" --ecu 127.0.0.1:13400 | tail -3
@@ -99,10 +122,10 @@ for _ in $(seq 50); do "$BIN/apctl" ucm info --ucm ucm.sock | grep -q "radar_app
 "$BIN/apctl" ucm info --ucm ucm.sock
 sh "ucm/clusters/radar_app/$( "$BIN/apctl" per get ucm/ucm.db cluster.radar_app.slot )/radar_app"
 
-step "Health: a supervised process that stops reporting, recovered by state management"
+step "Health: a process that stops reporting checkpoints to health management"
 "$BIN/apctl" em set FG_2 on --control em.sock
-sleep 12
-grep -E "supervised|FG_2" em.log | tail -8
+for _ in $(seq 300); do grep -q "exhausted" processes/redirected/phm.txt && break; sleep 0.1; done
+grep -E "expired|state management" processes/redirected/phm.txt | sed 's/^/  /'
 
 step "Shutdown"
 "$BIN/apctl" em set MachineFG off --control em.sock

@@ -12,6 +12,7 @@ publish = false
 ap-core.workspace = true
 ap-com.workspace = true
 ap-crypto.workspace = true
+ap-exec.workspace = true
 ap-log.workspace = true
 ap-nm.workspace = true
 ap-per.workspace = true
