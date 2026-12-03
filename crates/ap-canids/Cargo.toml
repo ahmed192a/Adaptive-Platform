@@ -1,0 +1,15 @@
+[package]
+name = "ap-canids"
+description = "Self-supervised CAN bus intrusion detection (masked message modeling Transformer) as an IdsM sensor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ap-core.workspace = true
+ap-diag.workspace = true
+
+[lints]
+workspace = true

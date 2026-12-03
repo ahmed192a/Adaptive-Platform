@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ap-core", "crates/ap-log", "crates/ap-per", "crates/ap-com", "crates/ap-diag", "crates/ap-phm", "crates/ap-nm", "crates/ap-tsync", "crates/ap-exec", "crates/ap-crypto", "crates/ap-sm", "crates/ap-http", "crates/ap-ucm", "crates/ap-ota", "crates/ap-dashboard", "crates/ap-demos", "crates/ap-tools", "crates/ap-idsm", "crates/ap-fw", "crates/ap-rds"]
+members = ["crates/ap-core", "crates/ap-log", "crates/ap-per", "crates/ap-com", "crates/ap-diag", "crates/ap-phm", "crates/ap-nm", "crates/ap-tsync", "crates/ap-exec", "crates/ap-crypto", "crates/ap-sm", "crates/ap-http", "crates/ap-ucm", "crates/ap-ota", "crates/ap-dashboard", "crates/ap-demos", "crates/ap-tools", "crates/ap-idsm", "crates/ap-fw", "crates/ap-rds", "crates/ap-canids"]
 
 [workspace.package]
 version = "0.3.0"
@@ -29,6 +29,7 @@ ap-ota = { path = "crates/ap-ota" }
 ap-idsm = { path = "crates/ap-idsm" }
 ap-fw = { path = "crates/ap-fw" }
 ap-rds = { path = "crates/ap-rds" }
+ap-canids = { path = "crates/ap-canids" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -53,3 +54,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# The CAN IDS runs a Transformer per window; unoptimized it makes the tests slow.
+[profile.dev.package.ap-canids]
+opt-level = 2
