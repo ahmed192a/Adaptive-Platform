@@ -4,9 +4,9 @@
 //! ap-canids info     --model M                       what the model file holds
 //! ap-canids verify   --model M                       compare the Rust inference with the stored golden vectors
 //! ap-canids fit      --model M --train F[,F] --val F[,F] --out OUT [--percentile 99.9] [--k 2] [--n 3]
-//!                    [--stride 1] [--fit-windows 20000] [--context]
+//!                    [--stride 1] [--fit-windows 20000] [--context] [--context-windows 2000]
 //!                                                    fit the scorer on attack-free captures
-//! ap-canids eval     --model M [--scoring embedding|context] [--stride 10] FILE...
+//! ap-canids eval     --model M [--scoring embedding|context] [--stride 10] [--scores-out CSV] FILE...
 //!                                                    detection metrics on labelled captures
 //! ap-canids run      --model M (--replay FILE | --can ADDR --can-peer ADDR) [--scoring ...]
 //!                                                    report alarms on a capture or a live virtual CAN bus
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use ap_canids::frame::parse_capture;
 use ap_canids::model::{Model, Window, windows_after_warmup};
-use ap_canids::stats::{Metrics, auroc, smooth};
+use ap_canids::stats::{Metrics, auroc, par_map, smooth};
 use ap_canids::{Attack, Detector, Frame, Labelled, Scoring, Simulator};
 use ap_diag::isotp::{CanInterface, UdpCan};
 
@@ -224,7 +224,8 @@ fn fit(a: &Args) -> Res<String> {
                 .cloned()
                 .collect()
         };
-        m.fit_context(&few(&train, 2000), &few(&val, 2000), pct)
+        let many = a.num("context-windows", 2000usize)?;
+        m.fit_context(&few(&train, many), &few(&val, many), pct)
             .map_err(|e| e.to_string())?;
         let _ = writeln!(
             o,
@@ -238,56 +239,100 @@ fn fit(a: &Args) -> Res<String> {
     Ok(o)
 }
 
-/// Metrics of one labelled capture, as in the paper (a window is an attack if any frame is).
-fn evaluate(m: &Model, frames: &[Labelled], scoring: Scoring, stride: usize) -> Res<String> {
-    let ws = windows_after_warmup(frames, &m.vocab, m.encoder.window, stride);
-    let labels: Vec<bool> = ws.iter().map(|w| w.attack.unwrap_or(false)).collect();
+/// Scores of the windows of one labelled capture: `(label, score, components)`, where the
+/// components are the standardized ID and byte scores of the context scorer.
+type Scored = (bool, f64, Option<(f64, f64)>);
+
+fn score_windows(m: &Model, ws: &[Window], scoring: Scoring) -> Res<Vec<Scored>> {
     if ws.iter().any(|w| w.attack.is_none()) {
         return Err("the capture has no labels (use the Car Hacking CSV format)".into());
     }
-    let (scores, threshold, k, n): (Vec<f64>, f64, usize, usize) = match scoring {
+    let label = |w: &Window| w.attack.unwrap_or(false);
+    match scoring {
         Scoring::Embedding => {
             let s = m
                 .scorer
                 .as_ref()
                 .ok_or("the model has no fitted embedding scorer")?;
-            (
-                ws.iter().filter_map(|w| m.score(w)).collect(),
-                s.threshold,
-                s.k,
-                s.n,
-            )
+            Ok(par_map(ws, |w| {
+                (
+                    label(w),
+                    s.maha.distance(&m.encoder.embed(&w.x, &w.ids)),
+                    None,
+                )
+            }))
         }
         Scoring::Context => {
-            let c = m
-                .context
-                .as_ref()
-                .ok_or("the model has no fitted context scorer")?;
-            (
-                ws.iter().filter_map(|w| m.context_score(w)).collect(),
-                c.threshold,
-                1,
-                1,
-            )
+            let (Some(h), Some(c)) = (m.heads.as_ref(), m.context.as_ref()) else {
+                return Err("the model has no fitted context scorer".into());
+            };
+            Ok(par_map(ws, |w| {
+                let z = c.standardize(c.raw(&h.context_scores(&m.encoder, &w.x, &w.ids), &w.ids));
+                (label(w), z.0.max(z.1), Some(z))
+            }))
         }
-    };
-    let over: Vec<bool> = scores.iter().map(|s| *s > threshold).collect();
-    let raw = Metrics::count(&labels, &over);
+    }
+}
+
+/// Metrics of scored windows, as in the paper (a window is an attack if any frame is): a readable
+/// summary and a `RESULT {json}` line.
+fn report(
+    name: &str,
+    scored: &[Scored],
+    threshold: f64,
+    (k, n): (usize, usize),
+    scoring: &str,
+) -> String {
+    let labels: Vec<bool> = scored.iter().map(|s| s.0).collect();
+    let values: Vec<f64> = scored.iter().map(|s| s.1).collect();
+    let over: Vec<bool> = values.iter().map(|s| *s > threshold).collect();
+    let at_threshold = Metrics::count(&labels, &over);
     let smoothed = Metrics::count(&labels, &smooth(&over, k, n));
     let attacks = labels.iter().filter(|l| **l).count();
-    let auc = auroc(&labels, &scores).map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
-    Ok(format!(
-        "{} windows ({attacks} attack), AUROC {auc}\n  threshold:    F1 {:.4}  precision {:.4}  recall {:.4}  FPR {:.2} %\n  {k}-of-{n}:       F1 {:.4}  precision {:.4}  recall {:.4}  FPR {:.2} %\n",
-        ws.len(),
-        raw.f1(),
-        raw.precision(),
-        raw.recall(),
-        100.0 * raw.fpr(),
+    let auc = auroc(&labels, &values);
+    let part = |pick: fn(&(f64, f64)) -> f64| -> Option<f64> {
+        let v: Option<Vec<f64>> = scored.iter().map(|s| s.2.as_ref().map(pick)).collect();
+        v.and_then(|v| auroc(&labels, &v))
+    };
+    let (auc_id, auc_byte) = (part(|z| z.0), part(|z| z.1));
+    let num = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |v| format!("{v:.6}"));
+    let mut o = format!(
+        "{name}: {} windows ({attacks} attack), AUROC {}\n  threshold:    F1 {:.4}  precision {:.4}  recall {:.4}  FPR {:.2} %\n  {k}-of-{n}:       F1 {:.4}  precision {:.4}  recall {:.4}  FPR {:.2} %\n",
+        scored.len(),
+        auc.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
+        at_threshold.f1(),
+        at_threshold.precision(),
+        at_threshold.recall(),
+        100.0 * at_threshold.fpr(),
         smoothed.f1(),
         smoothed.precision(),
         smoothed.recall(),
         100.0 * smoothed.fpr()
-    ))
+    );
+    if auc_id.is_some() {
+        let _ = writeln!(
+            o,
+            "  AUROC of the parts: masked ID {}  masked bytes {}",
+            num(auc_id),
+            num(auc_byte)
+        );
+    }
+    let _ = writeln!(
+        o,
+        "RESULT {{\"file\":{},\"scoring\":\"{scoring}\",\"windows\":{},\"attacks\":{attacks},\"auroc\":{},\"auroc_id\":{},\"auroc_byte\":{},\"threshold\":{threshold},\"f1\":{:.6},\"precision\":{:.6},\"recall\":{:.6},\"fpr\":{:.6},\"f1_smoothed\":{:.6},\"fpr_smoothed\":{:.6}}}",
+        ap_core::json::Json::String(name.to_owned()),
+        scored.len(),
+        num(auc),
+        num(auc_id),
+        num(auc_byte),
+        at_threshold.f1(),
+        at_threshold.precision(),
+        at_threshold.recall(),
+        at_threshold.fpr(),
+        smoothed.f1(),
+        smoothed.fpr()
+    );
+    o
 }
 
 fn eval(a: &Args) -> Res<String> {
@@ -297,9 +342,40 @@ fn eval(a: &Args) -> Res<String> {
     if a.files.is_empty() {
         return Err("eval needs at least one capture".into());
     }
+    let (threshold, k, n, name) = match sc {
+        Scoring::Embedding => {
+            let s = m
+                .scorer
+                .as_ref()
+                .ok_or("the model has no fitted embedding scorer")?;
+            (s.threshold, s.k, s.n, "embedding")
+        }
+        Scoring::Context => (
+            m.context
+                .as_ref()
+                .ok_or("the model has no fitted context scorer")?
+                .threshold,
+            1,
+            1,
+            "context",
+        ),
+    };
+    let mut dump = String::new();
     let mut o = String::new();
-    for f in &a.files {
-        let _ = write!(o, "{f}: {}", evaluate(&m, &load_capture(f)?, sc, stride)?);
+    for (i, f) in a.files.iter().enumerate() {
+        let frames = load_capture(f)?;
+        let ws = windows_after_warmup(&frames, &m.vocab, m.encoder.window, stride);
+        let scored = score_windows(&m, &ws, sc)?;
+        o.push_str(&report(f, &scored, threshold, (k, n), name));
+        for (j, (y, s, z)) in scored.iter().enumerate() {
+            let (zi, zb) = z.unwrap_or((f64::NAN, f64::NAN));
+            let _ = writeln!(dump, "{i},{j},{},{s},{zi},{zb}", u8::from(*y));
+        }
+    }
+    if let Some(path) = a.get("scores-out") {
+        let header = "file,window,attack,score,z_id,z_byte\n";
+        std::fs::write(path, format!("{header}{dump}")).map_err(|e| format!("{path}: {e}"))?;
+        let _ = writeln!(o, "wrote {path}");
     }
     Ok(o)
 }

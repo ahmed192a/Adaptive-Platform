@@ -384,3 +384,44 @@ mod tests {
         );
     }
 }
+
+/// Applies `f` to every item on all available cores and returns the results in order.
+///
+/// Scoring real captures means hundreds of thousands of encoder passes; windows are independent,
+/// so they are split into one contiguous chunk per core.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if threads <= 1 || items.len() < 2 * threads {
+        return items.iter().map(&f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|chunk| s.spawn(move || chunk.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for h in handles {
+            match h.join() {
+                Ok(part) => out.extend(part),
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        }
+        out
+    })
+}
+
+#[cfg(test)]
+mod par_tests {
+    use super::par_map;
+
+    #[test]
+    fn par_map_keeps_order() {
+        let v: Vec<u64> = (0..1000).collect();
+        assert_eq!(
+            par_map(&v, |x| x * 2),
+            v.iter().map(|x| x * 2).collect::<Vec<_>>()
+        );
+        assert!(par_map(&[] as &[u64], |x| *x).is_empty());
+    }
+}

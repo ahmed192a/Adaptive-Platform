@@ -26,7 +26,7 @@ use crate::frame::Labelled;
 use crate::nn::{
     ContextScores, Encoder, EncoderLayer, Heads, LayerNorm, Linear, positional_encoding,
 };
-use crate::stats::{Mahalanobis, percentile};
+use crate::stats::{Mahalanobis, par_map, percentile};
 
 /// Format identifier of the model file.
 pub const FORMAT: &str = "ap-canids/1";
@@ -99,12 +99,18 @@ impl ContextScorer {
         (f64::from(id), f64::from(byte))
     }
 
+    /// The two standardized scores `(z of ID NLL, z of byte error)` of raw window scores.
+    #[must_use]
+    pub fn standardize(&self, (id, byte): (f64, f64)) -> (f64, f64) {
+        let z = |v: f64, (mu, sd): (f64, f64)| ((v + 1e-6).ln() - mu) / sd;
+        (z(id, self.id), z(byte, self.byte))
+    }
+
     /// The combined score of a window.
     #[must_use]
     pub fn score(&self, c: &ContextScores, ids: &[usize]) -> f64 {
-        let (id, byte) = self.raw(c, ids);
-        let z = |v: f64, (mu, sd): (f64, f64)| ((v + 1e-6).ln() - mu) / sd;
-        z(id, self.id).max(z(byte, self.byte))
+        let (id, byte) = self.standardize(self.raw(c, ids));
+        id.max(byte)
     }
 }
 
@@ -704,16 +710,10 @@ impl Model {
         (k, n): (usize, usize),
         stride: usize,
     ) -> Result<(), ModelError> {
-        let emb: Vec<Vec<f32>> = train
-            .iter()
-            .map(|w| self.encoder.embed(&w.x, &w.ids))
-            .collect();
+        let emb: Vec<Vec<f32>> = par_map(train, |w| self.encoder.embed(&w.x, &w.ids));
         let maha =
             Mahalanobis::fit(&emb).ok_or_else(|| ModelError("too few training windows".into()))?;
-        let scores: Vec<f64> = val
-            .iter()
-            .map(|w| maha.distance(&self.encoder.embed(&w.x, &w.ids)))
-            .collect();
+        let scores: Vec<f64> = par_map(val, |w| maha.distance(&self.encoder.embed(&w.x, &w.ids)));
         let threshold =
             percentile(&scores, pct).ok_or_else(|| ModelError("no validation windows".into()))?;
         self.scorer = Some(Scorer {
@@ -741,8 +741,8 @@ impl Model {
             .ok_or_else(|| ModelError("the model has no pre-training heads".into()))?;
         let v = self.encoder.vocab;
         let (mut sum, mut cnt) = (vec![0.0f64; v], vec![0u64; v]);
-        for w in train {
-            let c = heads.context_scores(&self.encoder, &w.x, &w.ids);
+        let fitted = par_map(train, |w| heads.context_scores(&self.encoder, &w.x, &w.ids));
+        for (w, c) in train.iter().zip(&fitted) {
             for (e, &t) in c.byte_error.iter().zip(&w.ids) {
                 if let (Some(s), Some(n)) = (sum.get_mut(t), cnt.get_mut(t)) {
                     *s += f64::from(*e);
@@ -776,10 +776,9 @@ impl Model {
             threshold: 0.0,
             percentile: pct,
         };
-        let raw: Vec<(f64, f64)> = val
-            .iter()
-            .map(|w| scorer.raw(&heads.context_scores(&self.encoder, &w.x, &w.ids), &w.ids))
-            .collect();
+        let raw: Vec<(f64, f64)> = par_map(val, |w| {
+            scorer.raw(&heads.context_scores(&self.encoder, &w.x, &w.ids), &w.ids)
+        });
         let stat = |vals: Vec<f64>| {
             #[allow(clippy::cast_precision_loss)]
             let n = vals.len().max(1) as f64;
@@ -790,10 +789,12 @@ impl Model {
         };
         scorer.id = stat(raw.iter().map(|r| r.0).collect());
         scorer.byte = stat(raw.iter().map(|r| r.1).collect());
-        let z = |v: f64, (mu, sd): (f64, f64)| ((v + 1e-6).ln() - mu) / sd;
         let combined: Vec<f64> = raw
             .iter()
-            .map(|&(i, b)| z(i, scorer.id).max(z(b, scorer.byte)))
+            .map(|&r| {
+                let (i, b) = scorer.standardize(r);
+                i.max(b)
+            })
             .collect();
         scorer.threshold =
             percentile(&combined, pct).ok_or_else(|| ModelError("no validation windows".into()))?;

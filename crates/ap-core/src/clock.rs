@@ -55,12 +55,17 @@ impl ManualClock {
     /// Moves the clock forward by `by` (saturating at `u64::MAX` nanoseconds).
     pub fn advance(&self, by: Duration) {
         let add = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
-        // `fetch_update` with saturating add; the closure never returns `None`.
-        let _ = self
-            .nanos
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some(v.saturating_add(add))
-            });
+        // A saturating add, written as a compare-exchange loop (`fetch_update` is deprecated on new
+        // compilers and `try_update` does not exist on the minimum supported one).
+        let mut current = self.nanos.load(Ordering::Acquire);
+        while let Err(seen) = self.nanos.compare_exchange_weak(
+            current,
+            current.saturating_add(add),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            current = seen;
+        }
     }
 }
 
