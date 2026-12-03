@@ -21,11 +21,32 @@ pub struct Linear {
     pub b: Vec<f32>,
 }
 
+/// Dot product with eight independent partial sums, so the compiler can use SIMD (a single running
+/// sum is a dependency chain it may not reorder). The summation order differs from a plain loop by
+/// rounding only, as PyTorch's own blocked kernels do.
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca
+        .remainder()
+        .iter()
+        .zip(cb.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    for (x, y) in ca.zip(cb) {
+        for ((s, u), v) in acc.iter_mut().zip(x).zip(y) {
+            *s += u * v;
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
 impl Linear {
     /// Applies the layer to `x` (length `inp`), writing `y` (length `out`).
     pub fn apply(&self, x: &[f32], y: &mut [f32]) {
         for ((yo, row), bias) in y.iter_mut().zip(self.w.chunks_exact(self.inp)).zip(&self.b) {
-            *yo = row.iter().zip(x).fold(*bias, |acc, (w, v)| acc + w * v);
+            *yo = bias + dot(row, x);
         }
     }
 
@@ -255,7 +276,7 @@ impl Encoder {
                     let k = qkv
                         .get(j * 3 * d + d + off..j * 3 * d + d + off + hd)
                         .unwrap_or_default();
-                    *w = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    *w = dot(q, k) * scale;
                     max = max.max(*w);
                 }
                 let mut sum = 0.0;
