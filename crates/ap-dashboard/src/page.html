@@ -14,9 +14,10 @@
   main { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:16px; padding:16px 24px; }
   section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
   section.wide { grid-column:1 / -1; }
+  section.span2 { grid-column:span 2; } @media (max-width:760px) { section.span2 { grid-column:auto; } }
   h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 10px; }
   table { width:100%; border-collapse:collapse; } td { padding:3px 0; border-bottom:1px solid var(--line); vertical-align:top; }
-  td:last-child { text-align:right; font-family:ui-monospace, monospace; word-break:break-all; }
+  td:last-child { text-align:right; font-family:ui-monospace, monospace; overflow-wrap:anywhere; }
   .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; font-weight:600; }
   .ok { background:#e3f4ea; color:var(--ok); } .failed { background:#fff1dc; color:var(--warn); } .expired, .bad { background:#fde7e7; color:var(--bad); } .empty { background:var(--line); color:var(--muted); }
   button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
@@ -42,6 +43,13 @@
   <section><h2>Key slots</h2><table id="keys"></table></section>
   <section><h2>Software update (UCM)</h2><div id="ucm" class="muted">Not connected (start with --ucm).</div></section>
   <section><h2>Execution management</h2><div id="em" class="muted">Not connected (start with --em-control).</div></section>
+  <section id="fwcard" class="span2"><h2>Firewall</h2><table id="fw"></table>
+    <div class="row"><button onclick="probe('someip')">SOME/IP-SD</button><button onclick="probe('telnet')">Telnet attempt</button><button onclick="probe('scan')">Port scan</button><button onclick="probe('doip')">DoIP</button></div>
+    <div class="row"><button onclick="act('/api/fw/state?state=Running')">Running rules</button><button onclick="act('/api/fw/state?state=Workshop')">Workshop rules</button></div>
+    <p class="muted" id="fwout"></p><details><summary class="muted">nftables script</summary><pre id="nft"></pre></details></section>
+  <section id="idsmcard" class="span2"><h2>Intrusion detection (IdsM)</h2><table id="idsm"></table><table id="qsev"></table></section>
+  <section id="rdscard"><h2>Raw data stream</h2><table id="rds"></table>
+    <div class="row"><button onclick="act('/api/rds/corrupt')">Inject a corrupted frame</button></div></section>
   <section class="wide"><h2>Live log</h2><pre id="log"></pre></section>
 </main>
 <script>
@@ -54,6 +62,7 @@ async function act(path, body) {
   const j = await r.json(); refresh(); return j.ok ?? ('error: ' + j.error);
 }
 async function uds() { $('udsout').textContent = await act('/api/diag', $('uds').value); }
+async function probe(kind) { $('fwout').textContent = await act(`/api/fw/probe?kind=${kind}`); }
 async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').value)}&value=${encodeURIComponent($('pv').value)}`); }
 async function refresh() {
   const s = await (await fetch('/api/status')).json();
@@ -65,6 +74,11 @@ async function refresh() {
   rows('ts', [['Global time', t], ['Synchronized', s.tsync.synchronized], ['Timeout', s.tsync.timeout], ['Time leap', s.tsync.leap], ['Rate deviation', s.tsync.rate_ppm.toFixed(1) + ' ppm']]);
   rows('per', s.per.map(e => [esc(e.key), esc(e.value)]));
   $('keys').innerHTML = s.keys.map(k => `<tr><td>${esc(k.slot)} ${pill(k.state, k.state === 'loaded' ? 'ok' : k.state === 'corrupted' ? 'bad' : 'empty')} <button onclick="act('/api/keys/generate?slot=${esc(k.slot)}')">generate</button></td><td>${esc(k.public.slice(0, 12))}${k.public ? '…' : ''}</td></tr>`).join('');
+  rows('fw', [['Rule set', pill(s.fw.state, 'ok')], ['Packets dropped', s.fw.dropped], ...s.fw.rules.map(r => [`${esc(r.name)} ${pill(r.action, r.action === 'accept' ? 'ok' : 'bad')}`, `${r.hits} hit(s)`])]);
+  $('nft').textContent = s.fw.nft;
+  rows('idsm', s.idsm.stats.map(t => [esc(t.name), `${t.reported} reported · ${t.qualified} qualified · ${t.dropped} filtered`]));
+  rows('qsev', s.idsm.events.length ? s.idsm.events.map(e => [`${pill('QSEv', 'bad')} ${esc(e.name)} ×${e.count}`, esc(e.context)]) : [['<span class="muted">No qualified security events</span>', '']]);
+  if (s.rds) rows('rds', [['Endpoint', esc(s.rds.endpoint)], ['Frames received', s.rds.frames], ['Throughput', s.rds.rate.toFixed(2) + ' MB/s'], ['Data', s.rds.megabytes.toFixed(1) + ' MB'], ['Checksum errors', s.rds.errors ? pill(String(s.rds.errors), 'bad') : pill('0', 'ok')]]);
   if (s.ucm) {
     $('ucm').innerHTML = `<p>State: <b>${esc(s.ucm.state)}</b></p><table>` + (s.ucm.clusters.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.version)} ${pill(c.state, c.state === 'present' ? 'ok' : 'failed')}</td></tr>`).join('') || '<tr><td>No clusters installed</td><td></td></tr>') + '</table>';
   }

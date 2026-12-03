@@ -6,5 +6,5 @@ doc-valid-idents = [
     "SecurityAccess", "RoutineControl", "ECUReset", "TesterPresent", "DoIP", "ISO-TP", "SOME/IP",
     "SOME/IP-SD", "AUTOSAR", "DiagnosticSessionControl", "ReadDataByIdentifier",
     "WriteDataByIdentifier", "ReadDTCInformation", "ClearDiagnosticInformation", "SocketCAN",
-    "..",
+    "IdsM", "SEvs", "QSEvs", "nftables", "..",
 ]

@@ -1,7 +1,7 @@
 # Rust implementation
 
-Branch `rust/rewrite` implements the platform as a Cargo workspace of 17 crates (about 18 500 lines,
-200+ tests) written in safe Rust with only the standard library. The C++ tree is untouched and stays
+Branch `rust/rewrite` implements the platform as a Cargo workspace of 20 crates (about 30 000 lines,
+290 tests) written in safe Rust with only the standard library. The C++ tree is untouched and stays
 as the reference; nothing under `crates/` depends on it except the manifests in `App/Manifests`, which
 both implementations read.
 
@@ -19,12 +19,18 @@ cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test   # 103 UDS ch
 scripts/rust-platform-demo.sh                # the whole platform, see below
 ```
 
-`scripts/rust-platform-demo.sh` builds everything, generates a signing key and an execution manifest,
-and starts execution management, which launches state management, UCM, the OTA client, a DoIP ECU,
-the radar service and the web console (http://127.0.0.1:8080) as separate processes. It then runs the
-scripted UDS session, calls the radar service, publishes two signed packages that the OTA client
-installs through UCM (A/B slots), lets a supervised process fail until state management gives up on
-its function group, and shuts the machine down.
+`scripts/rust-platform-demo.sh` builds everything, generates a signing key, an execution manifest and
+a PHM manifest, and starts execution management, which launches state management, health management
+(`ap-phm`), UCM, the OTA client, a DoIP and CAN ECU, the radar service and the web console
+(http://127.0.0.1:8080) as separate processes; each reports `Running`, and the radar runs with resource
+limits and a restart policy. The script then kills the radar to show the restart, runs the scripted UDS
+session over DoIP and reads the ECU over ISO-TP, calls the radar service, publishes two signed packages
+that the OTA client installs through UCM (A/B slots), lets a supervised process hang until health and
+state management give up on its function group, and shuts the machine down.
+
+The video shows the same platform through the console, plus the parts the console hosts itself: the
+firewall judging probes and a port scan, the intrusion detection manager aggregating and qualifying the
+resulting security events, and a raw data stream whose corrupted frame becomes a security event.
 
 ## Crates
 
@@ -47,6 +53,9 @@ its function group, and shuts the machine down.
 | demo apps | `ap-demos` | `radar`, `supervised-service`, `nm-bus-monitor`, `time-sync-clock`, `persist-logger`, `secure-vault`. |
 | `ap_per_tool`, Java Manifest Builder, Java Service Generator | `ap-tools`, `ap_com::service!` | `apctl`: manifests, keys, packages, persistency, EM, UCM, DoIP, SD. Services are declared in Rust with `service!` instead of generated. |
 | — | `ap-http` | Minimal HTTP/1.1 server and client (limits, ranges, event streams) for the console and the update server. |
+| `ara::idsm` (new) | `ap-idsm` | Intrusion detection system manager: security event types with reporting modes, filter chain (machine state, sampling, aggregation, threshold), qualification, global rate and traffic limitation, statistics. |
+| Firewall (new) | `ap-fw` | Rule sets per machine state, stateful evaluation (replies to accepted flows), CIDR and port-range matching, rules that report security events, hit counters, JSON configuration, `nftables` script generation. |
+| `ara::rds` (new) | `ap-rds` | Raw data stream server and client over TCP: `WaitForConnection`, `Connect`, `ReadData`, `WriteData` with timeouts, `Shutdown`, statistics. |
 
 ## Principles
 
@@ -71,8 +80,11 @@ its function group, and shuts the machine down.
   application-side API, which is not implemented.
 * Error-domain ids and values are implementation choices and still need checking against the SWS
   tables (the same open item as in the C++ tree).
-* Event subscription on stream transports uses an in-band `SubscribeEventgroup` entry; SOME/IP over
-  UDP is used only for SD.
+* Event subscription on stream transports uses an in-band `SubscribeEventgroup` entry; over UDP,
+  clients subscribe through SD (`subscribe_eventgroup`) as the specification describes.
+* Resource limits are applied by starting processes through `nice`, `taskset`, `chrt`, `prlimit` and a
+  `sh` wrapper that joins the cgroup, for the same reason; memory and CPU quotas need a delegated
+  cgroup v2 directory (`ap-em --cgroup`).
 * EM stops processes with `SIGTERM` through `kill(1)`, then `SIGKILL`, because the standard library
   cannot send other signals without `unsafe`.
 * The cryptographic primitives avoid secret-dependent branches and table lookups but have not had an
@@ -93,7 +105,7 @@ its function group, and shuts the machine down.
 | phm | Health channels, supervision of the platform processes themselves |
 | nm / tsync | CAN bus driver for NM; gPTP and PTP hardware clocks |
 | log / per | DLT `GetLogInfo` and trace status; encrypted storage |
-| new clusters | IDSM, firewall, raw data stream (also not started in C++) |
+| new clusters | IdsM daemon with a sensor socket and a reporter to a back end; firewall applied to the kernel automatically (`nft -f` needs root); raw data stream over TLS |
 
 ## Repository clean-up left to decide
 

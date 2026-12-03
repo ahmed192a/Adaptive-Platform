@@ -31,11 +31,14 @@ dependencies = [
  "ap-crypto",
  "ap-diag",
  "ap-exec",
+ "ap-fw",
  "ap-http",
+ "ap-idsm",
  "ap-log",
  "ap-nm",
  "ap-per",
  "ap-phm",
+ "ap-rds",
  "ap-tsync",
  "ap-ucm",
 ]
@@ -73,8 +76,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ap-fw"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
+
+[[package]]
 name = "ap-http"
 version = "0.3.0"
+
+[[package]]
+name = "ap-idsm"
+version = "0.3.0"
+dependencies = [
+ "ap-core",
+]
 
 [[package]]
 name = "ap-log"
@@ -119,6 +136,10 @@ dependencies = [
  "ap-log",
  "ap-sm",
 ]
+
+[[package]]
+name = "ap-rds"
+version = "0.3.0"
 
 [[package]]
 name = "ap-sm"

@@ -12,6 +12,8 @@
 //! ```
 
 mod platform;
+mod rds;
+mod security;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -137,6 +139,9 @@ fn main() -> ExitCode {
         Ok(mut p) => {
             if let Some(path) = phm {
                 p.connect_phm(path);
+            }
+            if let Err(e) = p.start_rds() {
+                log.warn(format_args!("raw data stream demo not started: {e}"));
             }
             if let Some(Err(e)) = ap_exec::control::report_running() {
                 log.warn(format_args!("cannot report Running: {e}"));

@@ -9,7 +9,7 @@ outcome of every step, and writes doc/img/rust-platform-demo.mp4 (and a GIF with
     python3 -I Tools/demo/record_rust_demo.py --out doc/img --gif
 
 Needs: playwright (Python) with a Chrome/Chromium binary, and ffmpeg.
-Ports: 8080 (console), 8888 (update server), 13400 (DoIP) on 127.0.0.1.
+Ports: 8080 (console), 8888 (update server), 13400 (DoIP), 13500-13501/udp (virtual CAN) on 127.0.0.1.
 """
 
 import argparse
@@ -75,7 +75,7 @@ class Demo:
 def step_overview(d):
     d.wait_text("#em", "dashboard")
     d.caption("Rust Adaptive Platform: execution management started every process from the manifest", 4)
-    d.caption("State management, UCM, a DoIP ECU, the radar service and this console run as separate processes", 4)
+    d.caption("State management, health management, UCM, a DoIP/CAN ECU, the radar service and this console run as separate processes", 4.5)
 
 
 def step_update(d):
@@ -94,13 +94,16 @@ def step_update(d):
 
 def step_recovery(d):
     d.scroll_to("#em")
-    d.caption("FG_2 on starts a supervised process that stops reporting checkpoints after 1.5 s", 3)
+    d.caption("FG_2 on starts a process that reports checkpoints to the health management daemon ap-phm", 3.5)
     d.page.locator("#em button[onclick*='fg=FG_2&mode=on']").click()
+    d.scroll_to("#phm")
+    d.wait_text("#phm", "worker_alive (ap-phm)", 20)
+    d.caption("The console lists the daemon's supervision of the new process; after 1.5 s the process hangs", 3.5)
     d.scroll_to("#log")
-    d.wait_text("#log", "terminated unexpectedly in FG_2", 20)
-    d.caption("Its alive supervision expires, it exits, and execution management reports an execution error", 4)
-    d.wait_text("#log", "FG_2 is now off", 40)
-    d.caption("State management restarted it three times, then switched FG_2 off: the restart budget was spent", 5)
+    d.wait_text("#log", "supervision worker_alive of supervised expired", 20)
+    d.caption("ap-phm sees its alive supervision expire and asks state management to restart FG_2", 4)
+    d.wait_text("#log", "exhausted", 40)
+    d.caption("After three restarts the recovery budget is spent: state management switches FG_2 off", 5)
 
 
 def step_phm(d):
@@ -128,6 +131,34 @@ def step_diag(d):
     uds(d, "2E01001234", "6e0100", "Now the write succeeds; the stored DTCs are listed below")
 
 
+def step_security(d):
+    d.scroll_to("#fwcard")
+    d.page.get_by_role("button", name="Telnet attempt").click()
+    d.wait_text("#fwout", "rejected by rule telnet")
+    d.caption("Firewall: telnet from outside is rejected by a rule that also reports a security event", 3.5)
+    d.page.get_by_role("button", name="Port scan").click()
+    d.wait_text("#fwout", "20 of 20")
+    d.caption("A port scan: twenty packets dropped by the default policy, each one a security event", 3.5)
+    d.scroll_to("#idsmcard")
+    d.wait_text("#qsev", "FW_PACKET_DROPPED", 10)
+    d.caption("IdsM: one second of drops is aggregated into a single qualified event; telnet keeps its context", 4.5)
+    d.scroll_to("#fwcard")
+    d.page.get_by_role("button", name="Workshop rules").click()
+    d.page.get_by_role("button", name="DoIP").click()
+    d.wait_text("#fwout", "accepted by rule doip")
+    d.caption("In the Workshop machine state another rule set opens the DoIP port (nftables script below)", 4)
+    d.page.get_by_role("button", name="Running rules").click()
+
+
+def step_rds(d):
+    d.scroll_to("#rdscard")
+    d.wait_text("#rds", "MB/s")
+    d.caption("Raw data stream: a simulated lidar streams 32 KiB frames at 20 Hz over ap-rds", 3.5)
+    d.page.get_by_role("button", name="Inject a corrupted frame").click()
+    d.wait_text("#qsev", "RDS_INTEGRITY", 10)
+    d.caption("A corrupted frame fails its CRC and is reported to IdsM as an RDS_INTEGRITY event", 4)
+
+
 def step_nm(d):
     d.scroll_to("#nm")
     d.page.locator("#nm button[onclick*='request?node=2']").click()
@@ -151,10 +182,11 @@ def step_keys(d):
 def step_final(d):
     d.page.evaluate("window.scrollTo(0, 0)")
     d.caption("Time sync follows a 50 ppm fast grandmaster: slewed, never stepping backwards", 3.5)
-    d.caption("17 crates, safe Rust, no dependencies: github.com/ahmed192a/Adaptive-Platform (rust/rewrite)", 4)
+    d.caption("20 crates, safe Rust, no dependencies: github.com/ahmed192a/Adaptive-Platform (rust/rewrite)", 4)
 
 
-STEPS = [step_overview, step_update, step_recovery, step_phm, step_diag, step_nm, step_keys, step_final]
+STEPS = [step_overview, step_update, step_recovery, step_phm, step_diag, step_security, step_rds, step_nm,
+         step_keys, step_final]
 
 
 def make_media(src_webm, out_dir, gif):

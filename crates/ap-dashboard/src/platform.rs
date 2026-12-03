@@ -18,6 +18,9 @@ use ap_per::{KeyValueStorage, Value};
 use ap_phm::{CheckpointId, Status, Supervision, SupervisionId, Supervisor};
 use ap_tsync::{Config as TsConfig, TimeBase};
 
+use crate::rds::RdsDemo;
+use crate::security::{RDS_INTEGRITY, Security, UDS_INVALID_KEY};
+
 const ALIVE: CheckpointId = CheckpointId(1);
 const FUNCTION_GROUPS: [&str; 3] = ["MachineFG", "FG_1", "FG_2"];
 
@@ -37,6 +40,8 @@ pub(crate) struct Platform {
     em_control: Option<PathBuf>,
     ucm: Option<PathBuf>,
     phm_service: Option<PathBuf>,
+    security: Security,
+    rds: Option<RdsDemo>,
 }
 
 fn nm_state(s: NmState) -> &'static str {
@@ -127,6 +132,7 @@ impl Platform {
         let time = TimeBase::new(TsConfig::default(), Arc::clone(&clock));
         let diag = demo::persistent_server(Arc::clone(&clock), &data_dir.join("dtc.kv"))
             .map_err(|e| format!("fault memory: {e}"))?;
+        let security = Security::new(Arc::clone(&clock), log.with_context("sec"))?;
         log.info(format_args!("dashboard platform started (boot #{boots})"));
         Ok(Self {
             diag,
@@ -142,12 +148,29 @@ impl Platform {
             last_sync: Duration::ZERO,
             em_control,
             phm_service: None,
+            security,
+            rds: None,
             ucm,
         })
     }
 
+    /// Starts the raw data stream demo (two threads and a loopback TCP connection).
+    pub(crate) fn start_rds(&mut self) -> Result<(), String> {
+        self.rds = Some(RdsDemo::start(&self.log.with_context("rds"))?);
+        Ok(())
+    }
+
     /// Advances the simulation; call every 100 ms.
     pub(crate) fn tick(&mut self) {
+        if let Some(rds) = &self.rds {
+            for frame in rds.take_bad_frames() {
+                self.security.report(
+                    RDS_INTEGRITY,
+                    &format!("lidar frame {frame} failed its CRC"),
+                );
+            }
+        }
+        self.security.tick();
         if self.heartbeat {
             self.phm.report(ALIVE);
         }
@@ -272,6 +295,9 @@ impl Platform {
             ("em", em),
             ("ucm", self.ucm_status()),
             ("phm_daemon", self.phm_daemon_status()),
+            ("fw", self.security.firewall_json()),
+            ("idsm", self.security.idsm_json()),
+            ("rds", self.rds.as_ref().map_or(Json::Null, RdsDemo::json)),
         ])
     }
 
@@ -358,10 +384,23 @@ impl Platform {
             "/api/diag" => {
                 let request = ap_crypto::from_hex(&String::from_utf8_lossy(&req.body))
                     .ok_or("body must be hex")?;
-                Ok(self
-                    .diag
-                    .handle(&request)
-                    .map_or_else(|| "(no response)".into(), |r| ap_crypto::hex(&r)))
+                let response = self.diag.handle(&request);
+                if let Some([0x7F, 0x27, nrc @ (0x35 | 0x36)]) = response.as_deref() {
+                    self.security.report(
+                        UDS_INVALID_KEY,
+                        &format!("SecurityAccess key refused (NRC {nrc:#04x})"),
+                    );
+                }
+                Ok(response.map_or_else(|| "(no response)".into(), |r| ap_crypto::hex(&r)))
+            }
+            "/api/fw/probe" => self.security.probe(&p("kind")?),
+            "/api/fw/state" => self.security.set_state(&p("state")?),
+            "/api/rds/corrupt" => {
+                self.rds
+                    .as_ref()
+                    .ok_or("the raw data stream is not running")?
+                    .corrupt_next();
+                Ok("the next frame will be corrupted".into())
             }
             "/api/phm/stop" => {
                 self.heartbeat = false;
@@ -598,6 +637,117 @@ mod tests {
             "no EM connected"
         );
         assert_eq!(post(&mut p, "/api/unknown", "").0, 400);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn firewall_probes_become_qualified_security_events() {
+        let (mut p, clock, sink, dir) = platform("security");
+        let (code, body) = post(&mut p, "/api/fw/probe?kind=telnet", "");
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("rejected by rule telnet"), "{body}");
+        assert!(
+            post(&mut p, "/api/fw/probe?kind=scan", "")
+                .1
+                .contains("20 of 20")
+        );
+        assert!(
+            post(&mut p, "/api/fw/probe?kind=doip", "")
+                .1
+                .contains("dropped")
+        );
+        p.tick(); // the forbidden-service event qualifies at once
+        clock.advance(Duration::from_secs(1));
+        p.tick(); // the aggregated drops close their interval
+        let idsm = p.status().get("idsm").unwrap().clone();
+        let names: Vec<String> = idsm
+            .get("events")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.get("name").unwrap().as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["FW_PACKET_DROPPED", "FW_FORBIDDEN_SERVICE"]);
+        let records = sink.records();
+        assert!(
+            records
+                .iter()
+                .any(|r| r.message.contains("FW_PACKET_DROPPED x21"))
+        );
+
+        assert_eq!(post(&mut p, "/api/fw/state?state=Workshop", "").0, 200);
+        assert!(
+            post(&mut p, "/api/fw/probe?kind=doip", "")
+                .1
+                .contains("accepted by rule doip")
+        );
+        assert_eq!(post(&mut p, "/api/fw/probe?kind=bogus", "").0, 400);
+        assert!(
+            p.status()
+                .get("fw")
+                .unwrap()
+                .get("nft")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("tcp dport 13400 accept")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_keys_qualify_after_the_threshold() {
+        let (mut p, _clock, _, dir) = platform("keys");
+        post(&mut p, "/api/diag", "1003");
+        for _ in 0..2 {
+            post(&mut p, "/api/diag", "2701");
+            assert_eq!(
+                post(&mut p, "/api/diag", "270200000000").1,
+                "{\"ok\":\"7f2735\"}"
+            );
+        }
+        p.tick();
+        let idsm = p.status().get("idsm").unwrap().clone();
+        let events = idsm.get("events").unwrap().as_array().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "the first wrong key is below the threshold"
+        );
+        assert_eq!(
+            events[0].get("name").unwrap().as_str(),
+            Some("UDS_INVALID_KEY")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_data_stream_detects_corrupted_frames() {
+        let (mut p, _clock, _, dir) = platform("rds");
+        p.start_rds().unwrap();
+        assert_eq!(post(&mut p, "/api/rds/corrupt", "").0, 200);
+        let mut seen = false;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(20));
+            p.tick();
+            let idsm = p.status().get("idsm").unwrap().clone();
+            if idsm
+                .get("events")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.get("name").unwrap().as_str() == Some("RDS_INTEGRITY"))
+            {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the corrupted frame became a security event");
+        let rds = p.status().get("rds").unwrap().clone();
+        assert_eq!(rds.get("errors").unwrap().as_u64(), Some(1));
+        assert!(rds.get("frames").unwrap().as_u64().unwrap() >= 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
