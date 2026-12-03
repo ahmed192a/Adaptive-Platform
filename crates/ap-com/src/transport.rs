@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,9 +21,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::ComError;
-use crate::message::{Header, Message, MessageType, ReturnCode, SessionCounter};
+use crate::message::{HEADER_LEN, Header, Message, MessageType, ReturnCode, SessionCounter};
 use crate::sd::{Entry, EntryData, EntryKind, SD_SERVICE_ID, SdMessage};
-use crate::wire::{Deserialize, from_bytes};
+use crate::tp;
+use crate::wire::{Deserialize, Serialize, from_bytes, to_bytes};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -52,6 +53,103 @@ impl Stream for UnixStream {
     }
     fn close(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// A connected UDP socket presented as a stream of whole SOME/IP messages: every `write` must hold
+/// one complete message (as [`write_message`] produces), and reads return reassembled messages.
+struct UdpStream {
+    socket: Arc<UdpSocket>,
+    closed: Arc<AtomicBool>,
+    pending: Vec<u8>,
+    reassembler: tp::Reassembler,
+}
+
+impl UdpStream {
+    fn connect(addr: SocketAddr) -> io::Result<Self> {
+        let local: SocketAddr = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        }
+        .parse()
+        .map_err(io::Error::other)?;
+        let socket = UdpSocket::bind(local)?;
+        socket.connect(addr)?;
+        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        Ok(Self {
+            socket: Arc::new(socket),
+            closed: Arc::new(AtomicBool::new(false)),
+            pending: Vec::new(),
+            reassembler: tp::Reassembler::default(),
+        })
+    }
+}
+
+impl Read for UdpStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut buf = vec![0u8; 65_536];
+        while self.pending.is_empty() {
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            let n = match self.socket.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Ok(Some(msg)) = self.reassembler.feed(buf.get(..n).unwrap_or_default()) {
+                self.pending = msg.encode().map_err(io::Error::other)?;
+            }
+        }
+        let n = out.len().min(self.pending.len());
+        out.get_mut(..n)
+            .unwrap_or_default()
+            .copy_from_slice(self.pending.get(..n).unwrap_or_default());
+        self.pending.drain(..n);
+        Ok(n)
+    }
+}
+
+impl Write for UdpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match Message::decode(buf) {
+            Ok(msg) => {
+                for d in tp::segment(&msg, tp::DEFAULT_SEGMENT).map_err(io::Error::other)? {
+                    self.socket.send(&d)?;
+                }
+            }
+            Err(_) => {
+                self.socket.send(buf)?;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for UdpStream {
+    fn duplicate(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(Self {
+            socket: Arc::clone(&self.socket),
+            closed: Arc::clone(&self.closed),
+            pending: Vec::new(),
+            reassembler: tp::Reassembler::default(),
+        }))
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
     }
 }
 
@@ -127,14 +225,54 @@ pub enum LocalAddr {
     Tcp(SocketAddr),
     /// A Unix domain socket path.
     Unix(PathBuf),
+    /// A UDP socket address (see [`ServiceServer::add_udp`]).
+    Udp(SocketAddr),
 }
 
 type SharedWriter = Arc<Mutex<Box<dyn Stream>>>;
 
+/// Where a subscriber's events go.
+#[derive(Clone)]
+enum Sink {
+    Stream(SharedWriter),
+    Udp(Arc<UdpSocket>, SocketAddr),
+}
+
+impl Sink {
+    fn send(&self, msg: &Message) -> bool {
+        match self {
+            Self::Stream(w) => write_message(&mut **lock(w), msg).is_ok(),
+            Self::Udp(socket, to) => send_datagrams(socket, *to, msg).is_ok(),
+        }
+    }
+
+    fn close(&self) {
+        if let Self::Stream(w) = self {
+            lock(w).close();
+        }
+    }
+}
+
+/// Sends `msg` to `to`, segmented with SOME/IP-TP when it does not fit one datagram.
+pub fn send_datagrams(socket: &UdpSocket, to: SocketAddr, msg: &Message) -> Result<(), ComError> {
+    for d in tp::segment(msg, tp::DEFAULT_SEGMENT)? {
+        socket.send_to(&d, to)?;
+    }
+    Ok(())
+}
+
 struct Subscriber {
     connection: u64,
     eventgroup: u16,
-    writer: SharedWriter,
+    sink: Sink,
+}
+
+struct Field {
+    getter: u16,
+    setter: u16,
+    notifier: u16,
+    value: Vec<u8>,
+    validate: fn(&[u8]) -> bool,
 }
 
 struct Shared {
@@ -145,6 +283,47 @@ struct Shared {
     session: Mutex<SessionCounter>,
     running: AtomicBool,
     next_connection: AtomicU64,
+    fields: Mutex<Vec<Field>>,
+    udp: Mutex<Option<Arc<UdpSocket>>>,
+}
+
+impl Shared {
+    fn notification(&self, event_id: u16, payload: Vec<u8>) -> Message {
+        let (session_id, _) = lock(&self.session).next_id();
+        Message {
+            header: Header {
+                service_id: self.service_id,
+                method_id: event_id,
+                client_id: 0,
+                session_id,
+                interface_version: self.major,
+                message_type: MessageType::Notification,
+                return_code: ReturnCode::Ok,
+            },
+            payload,
+        }
+    }
+
+    fn notify(&self, event_id: u16, payload: &[u8]) -> usize {
+        let msg = self.notification(event_id, payload.to_vec());
+        let mut delivered = 0;
+        lock(&self.subscribers).retain(|s| {
+            if s.eventgroup != event_id {
+                return true;
+            }
+            let ok = s.sink.send(&msg);
+            delivered += usize::from(ok);
+            ok
+        });
+        delivered
+    }
+}
+
+fn udp_connection_id(addr: SocketAddr) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    addr.hash(&mut h);
+    h.finish() | (1 << 63)
 }
 
 enum Listener {
@@ -175,6 +354,7 @@ pub struct ServiceServer {
     shared: Arc<Shared>,
     local: LocalAddr,
     accept_thread: Option<JoinHandle<()>>,
+    udp_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for ServiceServer {
@@ -246,6 +426,8 @@ impl ServiceServer {
             session: Mutex::new(SessionCounter::new()),
             running: AtomicBool::new(true),
             next_connection: AtomicU64::new(1),
+            fields: Mutex::new(Vec::new()),
+            udp: Mutex::new(None),
         });
         let s = Arc::clone(&shared);
         let accept_thread = thread::spawn(move || {
@@ -266,6 +448,7 @@ impl ServiceServer {
             shared,
             local,
             accept_thread: Some(accept_thread),
+            udp_threads: Mutex::new(Vec::new()),
         })
     }
 
@@ -289,31 +472,88 @@ impl ServiceServer {
 
     /// Sends event `event_id` to every subscriber; returns how many received it.
     pub fn notify(&self, event_id: u16, payload: &[u8]) -> Result<usize, ComError> {
-        let (session_id, _) = lock(&self.shared.session).next_id();
-        let msg = Message {
-            header: Header {
-                service_id: self.shared.service_id,
-                method_id: event_id,
-                client_id: 0,
-                session_id,
-                interface_version: self.shared.major,
-                message_type: MessageType::Notification,
-                return_code: ReturnCode::Ok,
-            },
-            payload: payload.to_vec(),
-        };
-        let bytes = msg.encode()?;
+        if payload.len() + HEADER_LEN > crate::message::MAX_MESSAGE_LEN {
+            return Err(ComError::InvalidLength);
+        }
+        Ok(self.shared.notify(event_id, payload))
+    }
+
+    /// Also serves the service over UDP at `addr` (port 0 picks a free port) and returns the bound
+    /// address. Large messages are segmented with SOME/IP-TP.
+    pub fn add_udp(&self, addr: impl ToSocketAddrs) -> Result<SocketAddr, ComError> {
+        let socket = Arc::new(UdpSocket::bind(addr)?);
+        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let local = socket.local_addr()?;
+        *lock(&self.shared.udp) = Some(Arc::clone(&socket));
+        let shared = Arc::clone(&self.shared);
+        lock(&self.udp_threads).push(thread::spawn(move || serve_udp(&shared, &socket)));
+        Ok(local)
+    }
+
+    /// Subscribes (or with `subscribe == false` unsubscribes) the UDP endpoint `addr` to
+    /// `eventgroup`. Used by service discovery; needs [`add_udp`](Self::add_udp) first.
+    pub fn subscribe_udp(
+        &self,
+        eventgroup: u16,
+        addr: SocketAddr,
+        subscribe: bool,
+    ) -> Result<(), ComError> {
+        let socket = lock(&self.shared.udp)
+            .clone()
+            .ok_or(ComError::InvalidField("no UDP endpoint"))?;
+        let connection = udp_connection_id(addr);
         let mut subs = lock(&self.shared.subscribers);
-        let mut delivered = 0;
-        subs.retain(|s| {
-            if s.eventgroup != event_id {
-                return true;
-            }
-            let ok = lock(&s.writer).write_all(&bytes).is_ok();
-            delivered += usize::from(ok);
-            ok
+        subs.retain(|s| !(s.connection == connection && s.eventgroup == eventgroup));
+        if subscribe {
+            subs.push(Subscriber {
+                connection,
+                eventgroup,
+                sink: Sink::Udp(socket, addr),
+            });
+        }
+        Ok(())
+    }
+
+    /// Declares a field with `getter` and `setter` method ids and the `notifier` event id,
+    /// initialised to `T::default()`.
+    pub fn register_field<T: Serialize + Deserialize + Default>(
+        &self,
+        getter: u16,
+        setter: u16,
+        notifier: u16,
+    ) -> Result<(), ComError> {
+        let value = to_bytes(&T::default())?;
+        lock(&self.shared.fields).push(Field {
+            getter,
+            setter,
+            notifier,
+            value,
+            validate: |b| from_bytes::<T>(b).is_ok(),
         });
-        Ok(delivered)
+        Ok(())
+    }
+
+    /// The serialized value of the field whose getter is `getter`.
+    #[must_use]
+    pub fn field_value(&self, getter: u16) -> Option<Vec<u8>> {
+        lock(&self.shared.fields)
+            .iter()
+            .find(|f| f.getter == getter)
+            .map(|f| f.value.clone())
+    }
+
+    /// Sets a field and notifies its subscribers; returns how many received the update.
+    pub fn set_field(&self, getter: u16, value: &[u8]) -> Result<usize, ComError> {
+        let notifier = {
+            let mut fields = lock(&self.shared.fields);
+            let f = fields
+                .iter_mut()
+                .find(|f| f.getter == getter)
+                .ok_or(ComError::InvalidField("field"))?;
+            value.clone_into(&mut f.value);
+            f.notifier
+        };
+        Ok(self.shared.notify(notifier, value))
     }
 }
 
@@ -323,12 +563,72 @@ impl Drop for ServiceServer {
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
+        for t in lock(&self.udp_threads).drain(..) {
+            let _ = t.join();
+        }
         for s in lock(&self.shared.subscribers).drain(..) {
-            lock(&s.writer).close();
+            s.sink.close();
         }
         if let LocalAddr::Unix(path) = &self.local {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+fn serve_connection(shared: &Shared, stream: Box<dyn Stream>) {
+    let connection = shared.next_connection.fetch_add(1, Ordering::Relaxed);
+    let Ok(writer) = stream.duplicate() else {
+        return;
+    };
+    let sink = Sink::Stream(Arc::new(Mutex::new(writer)));
+    let mut reader = MessageReader::new(stream);
+    while shared.running.load(Ordering::Acquire) {
+        let Ok(Some(msg)) = reader.read_message() else {
+            break;
+        };
+        if let Some(r) = respond(shared, connection, &sink, &msg) {
+            if !sink.send(&r) {
+                break;
+            }
+        }
+    }
+    lock(&shared.subscribers).retain(|s| s.connection != connection);
+}
+
+fn serve_udp(shared: &Shared, socket: &Arc<UdpSocket>) {
+    let mut reassembler = tp::Reassembler::default();
+    let mut buf = vec![0u8; 65_536];
+    while shared.running.load(Ordering::Acquire) {
+        let (n, from) = match socket.recv_from(&mut buf) {
+            Ok(r) => r,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        let Ok(Some(msg)) = reassembler.feed(buf.get(..n).unwrap_or_default()) else {
+            continue;
+        };
+        let sink = Sink::Udp(Arc::clone(socket), from);
+        if let Some(r) = respond(shared, udp_connection_id(from), &sink, &msg) {
+            sink.send(&r);
+        }
+    }
+}
+
+fn respond(shared: &Shared, connection: u64, sink: &Sink, msg: &Message) -> Option<Message> {
+    if msg.header.service_id == SD_SERVICE_ID {
+        handle_subscription(shared, connection, sink, msg)
+    } else {
+        handle_request(shared, msg)
     }
 }
 
@@ -348,29 +648,27 @@ fn reply(
     }
 }
 
-fn serve_connection(shared: &Shared, stream: Box<dyn Stream>) {
-    let connection = shared.next_connection.fetch_add(1, Ordering::Relaxed);
-    let Ok(writer) = stream.duplicate() else {
-        return;
-    };
-    let writer: SharedWriter = Arc::new(Mutex::new(writer));
-    let mut reader = MessageReader::new(stream);
-    while shared.running.load(Ordering::Acquire) {
-        let Ok(Some(msg)) = reader.read_message() else {
-            break;
-        };
-        let response = if msg.header.service_id == SD_SERVICE_ID {
-            handle_subscription(shared, connection, &writer, &msg)
-        } else {
-            handle_request(shared, &msg)
-        };
-        if let Some(r) = response {
-            if write_message(&mut **lock(&writer), &r).is_err() {
-                break;
-            }
+fn handle_field(
+    shared: &Shared,
+    method_id: u16,
+    payload: &[u8],
+) -> Option<Result<Vec<u8>, ReturnCode>> {
+    let (notifier, value) = {
+        let mut fields = lock(&shared.fields);
+        let f = fields
+            .iter_mut()
+            .find(|f| f.getter == method_id || f.setter == method_id)?;
+        if f.getter == method_id {
+            return Some(Ok(f.value.clone()));
         }
-    }
-    lock(&shared.subscribers).retain(|s| s.connection != connection);
+        if !(f.validate)(payload) {
+            return Some(Err(ReturnCode::MalformedMessage));
+        }
+        f.value = payload.to_vec();
+        (f.notifier, f.value.clone())
+    };
+    shared.notify(notifier, &value);
+    Some(Ok(value))
 }
 
 fn handle_request(shared: &Shared, msg: &Message) -> Option<Message> {
@@ -389,7 +687,8 @@ fn handle_request(shared: &Shared, msg: &Message) -> Option<Message> {
     if h.interface_version != shared.major {
         return error(ReturnCode::WrongInterfaceVersion);
     }
-    let result = lock(&shared.handler).handle(h.method_id, &msg.payload);
+    let result = handle_field(shared, h.method_id, &msg.payload)
+        .unwrap_or_else(|| lock(&shared.handler).handle(h.method_id, &msg.payload));
     if !expects_reply {
         return None;
     }
@@ -402,11 +701,12 @@ fn handle_request(shared: &Shared, msg: &Message) -> Option<Message> {
 fn handle_subscription(
     shared: &Shared,
     connection: u64,
-    writer: &SharedWriter,
+    sink: &Sink,
     msg: &Message,
 ) -> Option<Message> {
     let sd = SdMessage::from_message(msg).ok()?;
     let mut acks = Vec::new();
+    let mut initial = Vec::new();
     for e in sd
         .entries
         .iter()
@@ -419,15 +719,24 @@ fn handle_subscription(
         else {
             continue;
         };
-        let mut subs = lock(&shared.subscribers);
-        subs.retain(|s| !(s.connection == connection && s.eventgroup == eventgroup_id));
         let accepted = e.service_id == shared.service_id && e.major_version == shared.major;
-        if accepted && e.ttl > 0 {
-            subs.push(Subscriber {
-                connection,
-                eventgroup: eventgroup_id,
-                writer: Arc::clone(writer),
-            });
+        {
+            let mut subs = lock(&shared.subscribers);
+            subs.retain(|s| !(s.connection == connection && s.eventgroup == eventgroup_id));
+            if accepted && e.ttl > 0 {
+                subs.push(Subscriber {
+                    connection,
+                    eventgroup: eventgroup_id,
+                    sink: sink.clone(),
+                });
+                // A new subscriber of a field receives its current value at once.
+                if let Some(f) = lock(&shared.fields)
+                    .iter()
+                    .find(|f| f.notifier == eventgroup_id)
+                {
+                    initial.push((eventgroup_id, f.value.clone()));
+                }
+            }
         }
         acks.push(Entry {
             kind: EntryKind::SubscribeEventgroupAck,
@@ -438,6 +747,9 @@ fn handle_subscription(
             },
             ..*e
         });
+    }
+    for (event, value) in initial {
+        sink.send(&shared.notification(event, value));
     }
     let (session_id, _) = lock(&shared.session).next_id();
     SdMessage {
@@ -477,6 +789,90 @@ impl<T: Deserialize> EventReceiver<T> {
     /// The next value if one is queued.
     pub fn try_recv(&self) -> Option<Result<T, ComError>> {
         self.rx.try_recv().ok().map(|b| from_bytes(&b))
+    }
+}
+
+/// Server-side handle of a field declared with [`ServiceServer::register_field`].
+#[derive(Debug)]
+pub struct FieldSkeleton<'a, T> {
+    server: &'a ServiceServer,
+    getter: u16,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<'a, T: Serialize + Deserialize> FieldSkeleton<'a, T> {
+    /// The field of `server` whose getter is `getter`.
+    #[must_use]
+    pub fn new(server: &'a ServiceServer, getter: u16) -> Self {
+        Self {
+            server,
+            getter,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// The current value.
+    pub fn get(&self) -> Result<T, ComError> {
+        from_bytes(
+            &self
+                .server
+                .field_value(self.getter)
+                .ok_or(ComError::InvalidField("field"))?,
+        )
+    }
+
+    /// Stores a new value and notifies subscribers; returns how many received it.
+    pub fn update(&self, value: &T) -> Result<usize, ComError> {
+        self.server.set_field(self.getter, &to_bytes(value)?)
+    }
+}
+
+/// Client-side handle of a field: get, set and subscribe.
+#[derive(Debug)]
+pub struct FieldProxy<'a, T> {
+    client: &'a ServiceClient,
+    ids: (u16, u16, u16),
+    timeout: Duration,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<'a, T: Serialize + Deserialize> FieldProxy<'a, T> {
+    /// The field with the given getter, setter and notifier ids.
+    #[must_use]
+    pub fn new(
+        client: &'a ServiceClient,
+        getter: u16,
+        setter: u16,
+        notifier: u16,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            client,
+            ids: (getter, setter, notifier),
+            timeout,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Reads the value.
+    pub fn get(&self) -> Result<T, ComError> {
+        from_bytes(&self.client.call(self.ids.0, &[], self.timeout)?)
+    }
+
+    /// Writes the value; returns the value the provider stored.
+    pub fn set(&self, value: &T) -> Result<T, ComError> {
+        from_bytes(
+            &self
+                .client
+                .call(self.ids.1, &to_bytes(value)?, self.timeout)?,
+        )
+    }
+
+    /// Subscribes to changes; the current value arrives first.
+    pub fn subscribe(&self) -> Result<EventReceiver<T>, ComError> {
+        self.client
+            .subscribe(self.ids.2, self.timeout)
+            .map(EventReceiver::new)
     }
 }
 
@@ -527,11 +923,17 @@ impl ServiceClient {
         Self::start(Box::new(UnixStream::connect(path)?), service_id, major)
     }
 
+    /// Talks to a server's UDP endpoint. Messages larger than one datagram use SOME/IP-TP.
+    pub fn connect_udp(addr: SocketAddr, service_id: u16, major: u8) -> Result<Self, ComError> {
+        Self::start(Box::new(UdpStream::connect(addr)?), service_id, major)
+    }
+
     /// Connects to wherever `addr` points.
     pub fn connect(addr: &LocalAddr, service_id: u16, major: u8) -> Result<Self, ComError> {
         match addr {
             LocalAddr::Tcp(a) => Self::connect_tcp(a, service_id, major),
             LocalAddr::Unix(p) => Self::connect_unix(p, service_id, major),
+            LocalAddr::Udp(a) => Self::connect_udp(*a, service_id, major),
         }
     }
 
@@ -841,6 +1243,47 @@ mod tests {
         assert_eq!(
             client.call(1, b"", Duration::from_millis(50)),
             Err(ComError::Timeout)
+        );
+    }
+
+    #[test]
+    fn methods_and_events_over_udp_with_tp() {
+        let server = echo_server();
+        let udp = server.add_udp("127.0.0.1:0").unwrap();
+        let client = ServiceClient::connect(&LocalAddr::Udp(udp), 0x1234, 1).unwrap();
+        assert_eq!(client.call(1, b"ping", T).unwrap(), b"ping");
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
+        assert_eq!(client.call(1, &big, T).unwrap(), big, "segmented both ways");
+        assert_eq!(
+            client.call(2, b"", T),
+            Err(ComError::Remote(ReturnCode::NotReady))
+        );
+        let rx = EventReceiver::<Vec<u8>>::new(client.subscribe(0x8001, T).unwrap());
+        assert_eq!(server.notify(0x8001, &to_bytes(&big).unwrap()).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(T).unwrap(), big);
+    }
+
+    #[test]
+    fn fields_get_set_and_notify() {
+        let server = echo_server();
+        server.register_field::<u32>(0x10, 0x11, 0x8010).unwrap();
+        let client = ServiceClient::connect(server.local_addr(), 0x1234, 1).unwrap();
+        let field = FieldProxy::<u32>::new(&client, 0x10, 0x11, 0x8010, T);
+        assert_eq!(field.get().unwrap(), 0);
+        let changes = field.subscribe().unwrap();
+        assert_eq!(
+            changes.recv_timeout(T).unwrap(),
+            0,
+            "initial value on subscription"
+        );
+        assert_eq!(field.set(&42).unwrap(), 42);
+        assert_eq!(changes.recv_timeout(T).unwrap(), 42);
+        FieldSkeleton::<u32>::new(&server, 0x10).update(&7).unwrap();
+        assert_eq!(changes.recv_timeout(T).unwrap(), 7);
+        assert_eq!(field.get().unwrap(), 7);
+        assert_eq!(
+            client.call(0x11, &[1], T),
+            Err(ComError::Remote(ReturnCode::MalformedMessage))
         );
     }
 

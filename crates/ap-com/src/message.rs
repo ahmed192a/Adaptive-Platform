@@ -26,7 +26,7 @@ pub enum MessageType {
 }
 
 impl MessageType {
-    fn to_u8(self) -> u8 {
+    pub(crate) fn to_u8(self) -> u8 {
         match self {
             Self::Request => 0x00,
             Self::RequestNoReturn => 0x01,
@@ -78,7 +78,7 @@ pub enum ReturnCode {
 }
 
 impl ReturnCode {
-    fn to_u8(self) -> u8 {
+    pub(crate) fn to_u8(self) -> u8 {
         match self {
             Self::Ok => 0x00,
             Self::NotOk => 0x01,

@@ -17,6 +17,10 @@
 //!             /// Emitted when the radar detects an obstacle closer than the brake distance.
 //!             0x8001 => brake_event: u32;
 //!         }
+//!         fields {
+//!             /// Detection range in metres (getter 0x10, setter 0x11, notifier 0x8010).
+//!             0x10, 0x11, 0x8010 => range: u32;
+//!         }
 //!     }
 //! }
 //!
@@ -40,11 +44,16 @@
 //! let brakes = proxy.brake_event().unwrap();
 //! skeleton.brake_event(&3).unwrap();
 //! assert_eq!(brakes.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), 3);
+//!
+//! skeleton.range().update(&150).unwrap();
+//! assert_eq!(proxy.range().get().unwrap(), 150);
+//! assert_eq!(proxy.range().set(&80).unwrap(), 80);
 //! ```
 //!
 //! generates the module `radar` with a `Service` trait for the provider, a `Skeleton` that offers
 //! it and sends its events, and a `Proxy` with one typed method per method and one subscription
-//! function per event. Arguments are serialized as a tuple, so any type implementing
+//! function per event; each field gets a handle for get, set and subscribe on both sides
+//! (`fields` is optional, and the field type must implement `Default`). Arguments are serialized as a tuple, so any type implementing
 //! [`Serialize`](crate::wire::Serialize) and [`Deserialize`](crate::wire::Deserialize) can be used.
 
 /// Generates a typed service interface. See the [module documentation](mod@crate::service).
@@ -66,6 +75,14 @@ macro_rules! service {
                     $eid:literal => $event:ident : $ety:ty;
                 )*
             }
+            $(
+                fields {
+                    $(
+                        $(#[$fmeta:meta])*
+                        $fget:literal, $fset:literal, $fnot:literal => $field:ident : $fty:ty;
+                    )*
+                }
+            )?
         }
     ) => {
         $(#[$meta])*
@@ -123,9 +140,8 @@ macro_rules! service {
                     addr: impl ::std::net::ToSocketAddrs,
                     service: impl Service,
                 ) -> ::core::result::Result<Self, $crate::ComError> {
-                    let server = $crate::transport::ServiceServer::bind_tcp(
-                        addr, SERVICE_ID, MAJOR_VERSION, Dispatch(service))?;
-                    Ok(Self { server })
+                    Self::with_fields($crate::transport::ServiceServer::bind_tcp(
+                        addr, SERVICE_ID, MAJOR_VERSION, Dispatch(service))?)
                 }
 
                 /// Offers `service` on a Unix domain socket.
@@ -133,9 +149,23 @@ macro_rules! service {
                     path: impl ::core::convert::AsRef<::std::path::Path>,
                     service: impl Service,
                 ) -> ::core::result::Result<Self, $crate::ComError> {
-                    let server = $crate::transport::ServiceServer::bind_unix(
-                        path, SERVICE_ID, MAJOR_VERSION, Dispatch(service))?;
+                    Self::with_fields($crate::transport::ServiceServer::bind_unix(
+                        path, SERVICE_ID, MAJOR_VERSION, Dispatch(service))?)
+                }
+
+                fn with_fields(
+                    server: $crate::transport::ServiceServer,
+                ) -> ::core::result::Result<Self, $crate::ComError> {
+                    $( $( server.register_field::<$fty>($fget, $fset, $fnot)?; )* )?
                     Ok(Self { server })
+                }
+
+                /// Also offers the service over UDP; returns the bound address.
+                pub fn offer_udp(
+                    &self,
+                    addr: impl ::std::net::ToSocketAddrs,
+                ) -> ::core::result::Result<::std::net::SocketAddr, $crate::ComError> {
+                    self.server.add_udp(addr)
                 }
 
                 /// Where the service is offered.
@@ -143,6 +173,15 @@ macro_rules! service {
                 pub fn local_addr(&self) -> &$crate::transport::LocalAddr {
                     self.server.local_addr()
                 }
+
+                $( $(
+                    $(#[$fmeta])*
+                    ///
+                    /// The provider's handle of this field: read it or update it (which notifies).
+                    pub fn $field(&self) -> $crate::transport::FieldSkeleton<'_, $fty> {
+                        $crate::transport::FieldSkeleton::new(&self.server, $fget)
+                    }
+                )* )?
 
                 /// The underlying server.
                 #[must_use]
@@ -176,6 +215,15 @@ macro_rules! service {
                     let client = $crate::transport::ServiceClient::connect(addr, SERVICE_ID, MAJOR_VERSION)?;
                     Ok(Self { client, timeout: ::std::time::Duration::from_secs(5) })
                 }
+
+                $( $(
+                    $(#[$fmeta])*
+                    ///
+                    /// Get, set or subscribe to this field.
+                    pub fn $field(&self) -> $crate::transport::FieldProxy<'_, $fty> {
+                        $crate::transport::FieldProxy::new(&self.client, $fget, $fset, $fnot, self.timeout)
+                    }
+                )* )?
 
                 /// Sets how long calls wait for a response (default 5 s).
                 pub fn set_timeout(&mut self, timeout: ::std::time::Duration) {
@@ -229,6 +277,10 @@ mod tests {
                 /// The total after every change.
                 0x8001 => total: i64;
             }
+            fields {
+                /// A label clients may change.
+                0x20, 0x21, 0x8020 => label: String;
+            }
         }
     }
 
@@ -269,5 +321,13 @@ mod tests {
         assert_eq!(skeleton.total(&7).unwrap(), 1);
         assert_eq!(totals.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
         assert_eq!(counter::SERVICE_ID, 0x4242);
+
+        skeleton.label().update(&"lane".to_owned()).unwrap();
+        let udp = skeleton.offer_udp("127.0.0.1:0").unwrap();
+        let over_udp = counter::Proxy::connect(&crate::transport::LocalAddr::Udp(udp)).unwrap();
+        assert_eq!(over_udp.label().get().unwrap(), "lane");
+        assert_eq!(over_udp.label().set(&"exit".into()).unwrap(), "exit");
+        assert_eq!(skeleton.label().get().unwrap(), "exit");
+        assert_eq!(over_udp.add(3).unwrap(), 4);
     }
 }

@@ -12,13 +12,16 @@
 //! * [`transport`]: SOME/IP over TCP and Unix domain sockets: a [`ServiceServer`](transport::ServiceServer)
 //!   dispatching method calls and sending events, and a [`ServiceClient`](transport::ServiceClient).
 //! * [`service!`](macro@crate::service): generates a typed proxy, skeleton and service trait from a service definition.
-//! * [`sd_net`]: SOME/IP-SD offers sent and received over UDP.
+//! * [`sd_net`]: SOME/IP-SD over UDP: offers, find, and event-group subscription.
+//! * [`tp`]: SOME/IP-TP segmentation; [`e2e`]: AUTOSAR E2E profile 4 protection.
 
+pub mod e2e;
 pub mod message;
 pub mod registry;
 pub mod sd;
 pub mod sd_net;
 pub mod service;
+pub mod tp;
 pub mod transport;
 pub mod wire;
 
