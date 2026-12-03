@@ -5,6 +5,8 @@
 //! capture records ([`MemorySink`]) and the platform can write to the console or a file.
 //!
 //! [`dlt::DltSink`] sends records to DLT Viewer over TCP; [`TeeSink`] writes to several sinks.
+//! Thresholds can change at run time through a shared [`LevelControl`], which the DLT sink
+//! updates from the viewer's `SetLogLevel` and `SetDefaultLogLevel` control messages.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -19,11 +21,12 @@
 
 pub mod dlt;
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Arguments, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ap_core::{AutosarError, DomainId};
 
@@ -62,6 +65,73 @@ impl Level {
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Run-time log thresholds shared by loggers: a default, and overrides per application and
+/// context (`None` switches logging off).
+///
+/// An empty context in an override means every context of the application; an empty
+/// application means every application. The most specific override wins.
+#[derive(Debug)]
+pub struct LevelControl {
+    default: RwLock<Option<Level>>,
+    overrides: RwLock<BTreeMap<(String, String), Option<Level>>>,
+}
+
+impl LevelControl {
+    /// A control with `default` as threshold for everything.
+    #[must_use]
+    pub fn new(default: Level) -> Arc<Self> {
+        Arc::new(Self {
+            default: RwLock::new(Some(default)),
+            overrides: RwLock::new(BTreeMap::new()),
+        })
+    }
+
+    /// The default threshold (`None`: off).
+    #[must_use]
+    pub fn default_level(&self) -> Option<Level> {
+        *self.default.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the default threshold.
+    pub fn set_default(&self, level: Option<Level>) {
+        *self.default.write().unwrap_or_else(PoisonError::into_inner) = level;
+    }
+
+    /// Overrides the threshold of `app`/`context` (empty strings are wildcards).
+    pub fn set(&self, app: &str, context: &str, level: Option<Level>) {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((app.to_owned(), context.to_owned()), level);
+    }
+
+    /// Removes the override of `app`/`context`, so the default applies again.
+    pub fn clear(&self, app: &str, context: &str) {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(app.to_owned(), context.to_owned()));
+    }
+
+    /// The threshold for `app`/`context` (`None`: off).
+    #[must_use]
+    pub fn threshold(&self, app: &str, context: &str) -> Option<Level> {
+        let overrides = self
+            .overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !overrides.is_empty() {
+            for (a, c) in [(app, context), (app, ""), ("", context), ("", "")] {
+                if let Some(level) = overrides.get(&(a.to_owned(), c.to_owned())) {
+                    return *level;
+                }
+            }
+        }
+        drop(overrides);
+        self.default_level()
     }
 }
 
@@ -219,6 +289,7 @@ pub struct Logger {
     context: Arc<str>,
     threshold: Level,
     sink: Arc<dyn Sink>,
+    control: Option<Arc<LevelControl>>,
 }
 
 impl fmt::Debug for Logger {
@@ -239,7 +310,16 @@ impl Logger {
             context: context.into(),
             threshold,
             sink,
+            control: None,
         }
+    }
+
+    /// Takes the threshold from `control` from now on (for this logger and the loggers made
+    /// from it with [`with_context`](Self::with_context)).
+    #[must_use]
+    pub fn with_control(mut self, control: Arc<LevelControl>) -> Self {
+        self.control = Some(control);
+        self
     }
 
     /// A logger for another context of the same application, sharing sink and threshold.
@@ -254,7 +334,12 @@ impl Logger {
     /// Whether a record at `level` would be emitted.
     #[must_use]
     pub fn is_enabled(&self, level: Level) -> bool {
-        level >= self.threshold
+        match &self.control {
+            Some(c) => c
+                .threshold(&self.app, &self.context)
+                .is_some_and(|t| level >= t),
+            None => level >= self.threshold,
+        }
     }
 
     /// Emits a record if `level` passes the threshold. The message is only formatted when it is
@@ -314,6 +399,37 @@ mod tests {
     fn setup(threshold: Level) -> (Logger, Arc<MemorySink>) {
         let sink = Arc::new(MemorySink::default());
         (Logger::new("APP", "ctx", threshold, sink.clone()), sink)
+    }
+
+    #[test]
+    fn level_control_changes_thresholds_at_run_time() {
+        let sink = Arc::new(MemorySink::default());
+        let control = LevelControl::new(Level::Info);
+        let em =
+            Logger::new("EM", "main", Level::Fatal, sink.clone()).with_control(control.clone());
+        let em_ctl = em.with_context("ctl");
+        let sm =
+            Logger::new("SM", "main", Level::Fatal, sink.clone()).with_control(control.clone());
+        assert!(em.is_enabled(Level::Info) && !em.is_enabled(Level::Debug));
+        control.set("EM", "", Some(Level::Verbose));
+        assert!(em.is_enabled(Level::Verbose) && em_ctl.is_enabled(Level::Verbose));
+        assert!(
+            !sm.is_enabled(Level::Debug),
+            "other applications keep the default"
+        );
+        control.set("EM", "ctl", None);
+        assert!(
+            !em_ctl.is_enabled(Level::Fatal),
+            "the most specific override wins: off"
+        );
+        assert!(em.is_enabled(Level::Debug));
+        control.clear("EM", "ctl");
+        control.clear("EM", "");
+        control.set_default(Some(Level::Error));
+        assert!(!em.is_enabled(Level::Warn) && sm.is_enabled(Level::Error));
+        control.set("", "", None);
+        assert!(!sm.is_enabled(Level::Fatal));
+        assert_eq!(control.default_level(), Some(Level::Error));
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! * standard input, one `FunctionGroup/mode` per line (handy from a shell or a FIFO);
 //! * the control socket given with `--control` (see `ap_exec::control`), used by `ap-sm`.
 //!
-//! With `--dlt 0.0.0.0:3490` its log is also served to DLT Viewer. With `--cgroup DIR` (a
+//! With `--dlt 0.0.0.0:3490` its log is also served to DLT Viewer, which can change its log
+//! levels at run time. With `--cgroup DIR` (a
 //! delegated cgroup v2 directory) memory and CPU quotas of the manifest are applied through
 //! cgroups; without it memory limits fall back to the address-space limit.
 //!
@@ -27,7 +28,7 @@ use std::time::Duration;
 use ap_exec::control::{Command, ControlServer, Notification, Reply, Request};
 use ap_exec::{ExecutionEvent, ExecutionManager, ExecutionManifest, MachineManifest, OsLauncher};
 use ap_log::dlt::DltSink;
-use ap_log::{ConsoleSink, Level, Logger, TeeSink};
+use ap_log::{ConsoleSink, Level, LevelControl, Logger, TeeSink};
 
 struct Args {
     root: PathBuf,
@@ -270,11 +271,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let levels = LevelControl::new(Level::Info);
     let log = match &args.dlt {
-        Some(addr) => match DltSink::listen(addr, "AP01") {
+        Some(addr) => match DltSink::listen_with_control(addr, "AP01", Arc::clone(&levels)) {
             Ok(dlt) => {
                 console.info(format_args!(
-                    "DLT viewers can connect to {}",
+                    "DLT viewers can connect to {} and change log levels",
                     dlt.local_addr()
                 ));
                 Logger::new(
@@ -283,6 +285,7 @@ fn main() -> ExitCode {
                     Level::Info,
                     Arc::new(TeeSink(vec![Arc::new(ConsoleSink), Arc::new(dlt)])),
                 )
+                .with_control(levels)
             }
             Err(e) => {
                 console.fatal(format_args!("cannot listen for DLT on {addr}: {e}"));

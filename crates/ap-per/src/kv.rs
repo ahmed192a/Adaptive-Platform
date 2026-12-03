@@ -63,12 +63,40 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Redundant copies kept by a [`KeyValueStorage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redundancy {
+    /// Previous versions kept next to the main file: `<name>.bak`, then `<name>.bak2`, … (at
+    /// least one).
+    pub backups: u8,
+    /// A directory that receives the same files on every sync, for example on another
+    /// partition. Used when every local copy is unreadable.
+    pub mirror: Option<PathBuf>,
+}
+
+impl Default for Redundancy {
+    fn default() -> Self {
+        Self {
+            backups: 1,
+            mirror: None,
+        }
+    }
+}
+
+/// One schema migration step: turns the content of version `n` into version `n + 1`.
+pub type MigrationStep = fn(&mut KeyValueStorage) -> Result<(), PerError>;
+
+/// Key holding the schema version maintained by [`KeyValueStorage::migrate`].
+pub const SCHEMA_KEY: &str = "schema.version";
+
 /// Key-value storage backed by a single file.
 #[derive(Debug)]
 pub struct KeyValueStorage {
     path: PathBuf,
     quota: u64,
     data: BTreeMap<String, Value>,
+    redundancy: Redundancy,
+    recovered_from: Option<PathBuf>,
 }
 
 impl KeyValueStorage {
@@ -80,25 +108,61 @@ impl KeyValueStorage {
     /// A main file that fails its integrity check is replaced by the `.bak` copy when that one is
     /// intact; if neither is usable [`PerError::Corrupted`] is returned.
     pub fn open(path: impl Into<PathBuf>, quota: u64) -> Result<Self, PerError> {
-        let path = path.into();
-        let main = read_file(&path)?;
-        let data = match main {
-            Some(bytes) => match decode(&bytes) {
-                Some(d) => d,
-                None => Self::recover(&path)?,
-            },
-            None => match read_file(&backup_path(&path))? {
-                Some(bytes) => decode(&bytes).ok_or_else(|| corrupted(&path))?,
-                None => BTreeMap::new(),
-            },
-        };
-        Ok(Self { path, quota, data })
+        Self::open_with(path, quota, Redundancy::default())
     }
 
-    fn recover(path: &Path) -> Result<BTreeMap<String, Value>, PerError> {
-        read_file(&backup_path(path))?
-            .and_then(|bytes| decode(&bytes))
-            .ok_or_else(|| corrupted(path))
+    /// Opens the storage with the given redundancy. Copies are tried newest first: the main
+    /// file, its backups, then the same files in the mirror directory. If files exist but none is
+    /// intact, [`PerError::Corrupted`] is returned; if none exists the storage starts empty.
+    pub fn open_with(
+        path: impl Into<PathBuf>,
+        quota: u64,
+        redundancy: Redundancy,
+    ) -> Result<Self, PerError> {
+        let path = path.into();
+        let redundancy = Redundancy {
+            backups: redundancy.backups.max(1),
+            ..redundancy
+        };
+        let mut candidates = generations(&path, redundancy.backups);
+        if let Some(mirror) = &redundancy.mirror {
+            if let Some(name) = path.file_name() {
+                candidates.extend(generations(&mirror.join(name), redundancy.backups));
+            }
+        }
+        let mut any_file = false;
+        for (i, candidate) in candidates.iter().enumerate() {
+            let Some(bytes) = read_file(candidate)? else {
+                continue;
+            };
+            any_file = true;
+            if let Some(data) = decode(&bytes) {
+                return Ok(Self {
+                    recovered_from: (i > 0).then(|| candidate.clone()),
+                    path,
+                    quota,
+                    data,
+                    redundancy,
+                });
+            }
+        }
+        if any_file {
+            return Err(corrupted(&path));
+        }
+        Ok(Self {
+            path,
+            quota,
+            data: BTreeMap::new(),
+            redundancy,
+            recovered_from: None,
+        })
+    }
+
+    /// The copy the content was loaded from, when it was not the main file (a backup or the
+    /// mirror). The next [`sync`](Self::sync) writes a fresh main file.
+    #[must_use]
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
     }
 
     /// Stores `value` under `key`. The change is in memory until [`sync`](Self::sync).
@@ -176,27 +240,129 @@ impl KeyValueStorage {
         (MAGIC.len() + 1 + 4 + body + 4) as u64
     }
 
-    /// Writes the current content to disk atomically.
+    /// Writes the current content to disk atomically, keeping the previous versions as backups
+    /// and updating the mirror.
     pub fn sync(&self) -> Result<(), PerError> {
         let bytes = encode(&self.data);
-        let tmp = tmp_path(&self.path);
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        if self.path.exists() {
-            fs::rename(&self.path, backup_path(&self.path))?;
-        }
-        fs::rename(&tmp, &self.path)?;
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            // Persist the directory entries too; failure is not fatal on filesystems that
-            // refuse to open directories.
-            if let Ok(d) = File::open(dir) {
-                let _ = d.sync_all();
+        write_rotating(&self.path, &bytes, self.redundancy.backups)?;
+        if let Some(mirror) = &self.redundancy.mirror {
+            if let Some(name) = self.path.file_name() {
+                fs::create_dir_all(mirror)?;
+                write_rotating(&mirror.join(name), &bytes, self.redundancy.backups)?;
             }
         }
         Ok(())
+    }
+
+    /// The schema version of the content (0 when it was never migrated).
+    #[must_use]
+    pub fn schema_version(&self) -> u64 {
+        self.get_u64(SCHEMA_KEY).unwrap_or(0)
+    }
+
+    /// Brings the content to schema version `steps.len()`: `steps[n]` turns version `n` into
+    /// `n + 1`. The content before the migration is saved as `<name>.v<old>` first, so
+    /// [`restore_schema`](Self::restore_schema) can return to it when the update is rolled back.
+    /// A failing step leaves the content as it was. Returns the versions before and after.
+    pub fn migrate(&mut self, steps: &[MigrationStep]) -> Result<(u64, u64), PerError> {
+        let from = self.schema_version();
+        let to = u64::try_from(steps.len()).unwrap_or(u64::MAX);
+        if from > to {
+            return Err(PerError::SchemaTooNew {
+                found: from,
+                supported: to,
+            });
+        }
+        if from == to {
+            return Ok((from, to));
+        }
+        write_atomic(&snapshot_path(&self.path, from), &encode(&self.data))?;
+        let before = self.data.clone();
+        let start = usize::try_from(from).unwrap_or(usize::MAX);
+        for (version, step) in (from..).zip(steps.iter().skip(start)) {
+            if let Err(e) = step(self).and_then(|()| self.set(SCHEMA_KEY, Value::U64(version + 1)))
+            {
+                self.data = before;
+                return Err(e);
+            }
+        }
+        self.sync()?;
+        Ok((from, to))
+    }
+
+    /// Replaces the content with the snapshot taken before migrating away from `version`, and
+    /// saves it.
+    pub fn restore_schema(&mut self, version: u64) -> Result<(), PerError> {
+        let path = snapshot_path(&self.path, version);
+        let bytes =
+            read_file(&path)?.ok_or_else(|| PerError::NotFound(path.display().to_string()))?;
+        self.data = decode(&bytes).ok_or_else(|| corrupted(&path))?;
+        self.sync()
+    }
+}
+
+/// The main file followed by its backup generations.
+fn generations(path: &Path, backups: u8) -> Vec<PathBuf> {
+    std::iter::once(path.to_path_buf())
+        .chain((1..=backups).map(|g| backup_generation(path, g)))
+        .collect()
+}
+
+fn backup_generation(path: &Path, generation: u8) -> PathBuf {
+    if generation <= 1 {
+        backup_path(path)
+    } else {
+        with_suffix(path, &format!(".bak{generation}"))
+    }
+}
+
+fn snapshot_path(path: &Path, version: u64) -> PathBuf {
+    with_suffix(path, &format!(".v{version}"))
+}
+
+/// Writes `bytes` to a temporary file, flushes it and renames it to `path`.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PerError> {
+    let tmp = tmp_path(path);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Shifts the backups one generation down, moves the main file to `.bak` and writes the new
+/// main file; a crash at any point leaves an intact copy.
+fn write_rotating(path: &Path, bytes: &[u8], backups: u8) -> Result<(), PerError> {
+    let tmp = tmp_path(path);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    for g in (1..backups).rev() {
+        let older = backup_generation(path, g);
+        if older.exists() {
+            fs::rename(&older, backup_generation(path, g + 1))?;
+        }
+    }
+    if path.exists() {
+        fs::rename(path, backup_path(path))?;
+    }
+    fs::rename(&tmp, path)?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Persists the directory entries too; failure is not fatal on filesystems that refuse to open
+/// directories.
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
 }
 
@@ -341,6 +507,128 @@ mod tests {
 
         let r = KeyValueStorage::open(&path, KeyValueStorage::DEFAULT_QUOTA).unwrap();
         assert_eq!(r.get_u64("v").unwrap(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn corrupt(path: &Path) {
+        let mut bytes = fs::read(path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn several_backup_generations_and_a_mirror() {
+        let dir = temp_dir("gens");
+        let path = dir.join("kv.bin");
+        let redundancy = Redundancy {
+            backups: 3,
+            mirror: Some(dir.join("mirror")),
+        };
+        let mut s = KeyValueStorage::open_with(&path, 4096, redundancy.clone()).unwrap();
+        for v in 1..=5 {
+            s.set("v", Value::U64(v)).unwrap();
+            s.sync().unwrap();
+        }
+        let generation = |g| backup_generation(&path, g);
+        assert!(generation(1).exists() && generation(2).exists() && generation(3).exists());
+        assert!(
+            !backup_generation(&path, 4).exists(),
+            "only three generations are kept"
+        );
+
+        corrupt(&path);
+        corrupt(&generation(1));
+        let r = KeyValueStorage::open_with(&path, 4096, redundancy.clone()).unwrap();
+        assert_eq!(
+            r.get_u64("v").unwrap(),
+            3,
+            "the newest intact generation wins"
+        );
+        assert_eq!(r.recovered_from(), Some(generation(2).as_path()));
+
+        for g in 2..=3 {
+            corrupt(&generation(g)); // main and the first backup are already damaged
+        }
+        let r = KeyValueStorage::open_with(&path, 4096, redundancy.clone()).unwrap();
+        assert_eq!(
+            r.get_u64("v").unwrap(),
+            5,
+            "the mirror has the latest version"
+        );
+        assert_eq!(
+            r.recovered_from(),
+            Some(dir.join("mirror/kv.bin").as_path())
+        );
+        r.sync().unwrap();
+        let r = KeyValueStorage::open_with(&path, 4096, redundancy).unwrap();
+        assert_eq!(
+            r.recovered_from(),
+            None,
+            "the next sync repaired the main file"
+        );
+        assert!(matches!(
+            KeyValueStorage::open(dir.join("mirror/../kv.bin.bak"), 4096),
+            Err(PerError::Corrupted(_))
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schema_migration_and_rollback() {
+        fn v0_to_v1(s: &mut KeyValueStorage) -> Result<(), PerError> {
+            // Version 1 stores the speed limit in km/h instead of m/s.
+            let mps = s.get_u64("speed_limit")?;
+            s.remove("speed_limit")?;
+            s.set("speed_limit_kmh", Value::U64(mps * 36 / 10))
+        }
+        fn v1_to_v2(s: &mut KeyValueStorage) -> Result<(), PerError> {
+            s.set("units", Value::Str("metric".into()))
+        }
+        fn broken(s: &mut KeyValueStorage) -> Result<(), PerError> {
+            s.get_u64("missing").map(drop)
+        }
+        let dir = temp_dir("migrate");
+        let path = dir.join("app.kv");
+        let mut s = KeyValueStorage::open(&path, 4096).unwrap();
+        s.set("speed_limit", Value::U64(25)).unwrap();
+        s.sync().unwrap();
+        assert_eq!(s.schema_version(), 0);
+
+        assert_eq!(s.migrate(&[v0_to_v1, v1_to_v2]).unwrap(), (0, 2));
+        let r = KeyValueStorage::open(&path, 4096).unwrap();
+        assert_eq!(r.get_u64("speed_limit_kmh").unwrap(), 90);
+        assert_eq!(r.get_str("units").unwrap(), "metric");
+        assert_eq!(r.schema_version(), 2);
+        assert_eq!(
+            s.migrate(&[v0_to_v1, v1_to_v2]).unwrap(),
+            (2, 2),
+            "nothing to do"
+        );
+        assert!(matches!(
+            s.migrate(&[v0_to_v1]),
+            Err(PerError::SchemaTooNew {
+                found: 2,
+                supported: 1
+            })
+        ));
+        let before: Vec<String> = s.keys().map(str::to_owned).collect();
+        assert!(s.migrate(&[v0_to_v1, v1_to_v2, broken]).is_err());
+        assert_eq!(
+            s.keys().map(str::to_owned).collect::<Vec<_>>(),
+            before,
+            "unchanged"
+        );
+
+        s.restore_schema(0).unwrap();
+        let r = KeyValueStorage::open(&path, 4096).unwrap();
+        assert_eq!(
+            r.get_u64("speed_limit").unwrap(),
+            25,
+            "rolled back to the old schema"
+        );
+        assert_eq!(r.schema_version(), 0);
+        assert!(matches!(s.restore_schema(7), Err(PerError::NotFound(_))));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -4,7 +4,9 @@
 //!   [`KeyValueStorage::sync`] writes a temporary file, flushes it to disk, keeps the previous
 //!   version as `<name>.bak` and renames the new one into place, so a crash at any point leaves
 //!   either the old or the new data readable. Loading falls back to the backup when the main file
-//!   fails its integrity check.
+//!   fails its integrity check. [`Redundancy`] keeps more backup generations and a mirror copy
+//!   in another directory; [`KeyValueStorage::migrate`] upgrades the stored schema step by step
+//!   on a software update and keeps a snapshot for rollback.
 //! * [`FileStorage`]: named binary files in a directory, with name validation (no path
 //!   traversal) and a size quota.
 
@@ -14,7 +16,7 @@ mod kv;
 
 pub use crc32::crc32;
 pub use file::FileStorage;
-pub use kv::{KeyValueStorage, Value};
+pub use kv::{KeyValueStorage, MigrationStep, Redundancy, SCHEMA_KEY, Value};
 
 use std::fmt;
 use std::io;
@@ -39,6 +41,13 @@ pub enum PerError {
     InvalidName(String),
     /// The value stored under a key has another type than requested.
     TypeMismatch(String),
+    /// The stored schema is newer than this software supports.
+    SchemaTooNew {
+        /// Schema version found in the storage.
+        found: u64,
+        /// Newest version this software can migrate to.
+        supported: u64,
+    },
     /// An operating-system I/O error.
     Io(io::Error),
 }
@@ -53,6 +62,12 @@ impl fmt::Display for PerError {
             }
             Self::InvalidName(n) => write!(f, "invalid name `{n}`"),
             Self::TypeMismatch(k) => write!(f, "value under `{k}` has a different type"),
+            Self::SchemaTooNew { found, supported } => {
+                write!(
+                    f,
+                    "stored schema {found} is newer than the supported {supported}"
+                )
+            }
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }
@@ -83,6 +98,7 @@ impl AutosarError for PerError {
             Self::InvalidName(_) => 4,
             Self::TypeMismatch(_) => 5,
             Self::Io(_) => 6,
+            Self::SchemaTooNew { .. } => 7,
         }
     }
 }

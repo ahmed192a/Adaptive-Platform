@@ -8,6 +8,11 @@
 //! * a difference above the leap threshold is **stepped**: the time jumps and the
 //!   [`Status::time_leap`] flag is raised until the next normal update;
 //! * if no update arrives for `timeout`, [`Status::timeout`] is raised.
+//!
+//! [`provider`] has the time sources that feed it: the system clock and an SNTP client, plus an
+//! SNTP server for handing a synchronized time on to other machines.
+
+pub mod provider;
 
 use std::fmt;
 use std::sync::Arc;
