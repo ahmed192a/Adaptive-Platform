@@ -13,6 +13,7 @@ use ap_per::{FileStorage, PerError};
 
 use crate::curve25519::{Ed25519Keypair, ed25519_verify, x25519_agree, x25519_public};
 use crate::mac::{HmacSha256, pbkdf2_sha256};
+use crate::p256::EcdsaPrivateKey;
 use crate::{CryptoError, SecretBytes, chacha, rng};
 
 /// Algorithm of the key held by a slot.
@@ -26,6 +27,10 @@ pub enum Algorithm {
     ChaCha20Poly1305,
     /// HMAC-SHA-256 key (32 bytes).
     HmacSha256,
+    /// ECDSA P-256 signing key (32-byte scalar).
+    EcdsaP256,
+    /// AES-256-GCM symmetric key.
+    Aes256Gcm,
 }
 
 impl Algorithm {
@@ -35,6 +40,8 @@ impl Algorithm {
             Self::X25519 => 2,
             Self::ChaCha20Poly1305 => 3,
             Self::HmacSha256 => 4,
+            Self::EcdsaP256 => 5,
+            Self::Aes256Gcm => 6,
         }
     }
 }
@@ -263,15 +270,19 @@ impl KeyStorageProvider {
 
     /// Generates a fresh key in slot `name`, replacing any previous key.
     pub fn generate(&mut self, name: &str) -> Result<(), CryptoError> {
-        self.prototype(name)?;
-        self.store(name, SecretBytes::new(rng::array::<32>()?.to_vec()))
+        let key = match self.prototype(name)?.algorithm {
+            Algorithm::EcdsaP256 => EcdsaPrivateKey::generate()?.to_bytes(),
+            _ => rng::array::<32>()?,
+        };
+        self.store(name, SecretBytes::new(key.to_vec()))
     }
 
     /// Imports `key` (32 bytes for every supported algorithm) into slot `name`.
     pub fn import(&mut self, name: &str, key: &[u8]) -> Result<(), CryptoError> {
-        self.prototype(name)?;
-        if key.len() != 32 {
-            return Err(CryptoError::InvalidKey);
+        let algorithm = self.prototype(name)?.algorithm;
+        let key: [u8; 32] = key.try_into().map_err(|_| CryptoError::InvalidKey)?;
+        if algorithm == Algorithm::EcdsaP256 {
+            EcdsaPrivateKey::from_bytes(&key)?;
         }
         self.store(name, SecretBytes::new(key.to_vec()))
     }
@@ -320,68 +331,122 @@ impl KeyStorageProvider {
         algorithm: Algorithm,
         usage: Usage,
     ) -> Result<[u8; 32], CryptoError> {
+        let (alg, key) = self.key_any(name, &[algorithm], usage)?;
+        debug_assert_eq!(alg, algorithm);
+        Ok(key)
+    }
+
+    /// The key of a slot whose algorithm is one of `allowed`, checked against `usage`.
+    fn key_any(
+        &self,
+        name: &str,
+        allowed: &[Algorithm],
+        usage: Usage,
+    ) -> Result<(Algorithm, [u8; 32]), CryptoError> {
         let (slot, key) = self.loaded(name)?;
-        if slot.proto.algorithm != algorithm {
+        if !allowed.contains(&slot.proto.algorithm) {
             return Err(CryptoError::Unsupported);
         }
         if !slot.proto.usage.allows(usage) {
             return Err(CryptoError::UsageViolation);
         }
-        key.expose().try_into().map_err(|_| CryptoError::InvalidKey)
+        let key = key
+            .expose()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidKey)?;
+        Ok((slot.proto.algorithm, key))
     }
 
-    /// The public key of an Ed25519 or X25519 slot.
-    pub fn public_key(&self, name: &str) -> Result<[u8; 32], CryptoError> {
+    /// The public key of an Ed25519 or X25519 slot (32 bytes) or an ECDSA P-256 slot (65-byte
+    /// uncompressed point).
+    pub fn public_key(&self, name: &str) -> Result<Vec<u8>, CryptoError> {
         let (slot, key) = self.loaded(name)?;
         let seed: [u8; 32] = key
             .expose()
             .try_into()
             .map_err(|_| CryptoError::InvalidKey)?;
         match slot.proto.algorithm {
-            Algorithm::Ed25519 => Ok(Ed25519Keypair::from_seed(&seed).public()),
-            Algorithm::X25519 => Ok(x25519_public(&seed)),
+            Algorithm::Ed25519 => Ok(Ed25519Keypair::from_seed(&seed).public().to_vec()),
+            Algorithm::X25519 => Ok(x25519_public(&seed).to_vec()),
+            Algorithm::EcdsaP256 => Ok(EcdsaPrivateKey::from_bytes(&seed)?
+                .public()
+                .to_sec1()
+                .to_vec()),
             _ => Err(CryptoError::Unsupported),
         }
     }
 
-    /// Signs `msg` with an Ed25519 slot.
+    /// Signs `msg` with an Ed25519 slot or an ECDSA P-256 slot (`r || s`, SHA-256).
     pub fn sign(&self, name: &str, msg: &[u8]) -> Result<[u8; 64], CryptoError> {
-        let mut seed = self.key_for(name, Algorithm::Ed25519, Usage::SIGN)?;
-        let sig = Ed25519Keypair::from_seed(&seed).sign(msg);
-        crate::zeroize(&mut seed);
-        Ok(sig)
+        let (alg, mut key) = self.key_any(
+            name,
+            &[Algorithm::Ed25519, Algorithm::EcdsaP256],
+            Usage::SIGN,
+        )?;
+        let sig = if alg == Algorithm::EcdsaP256 {
+            EcdsaPrivateKey::from_bytes(&key).map(|k| k.sign(msg))
+        } else {
+            Ok(Ed25519Keypair::from_seed(&key).sign(msg))
+        };
+        crate::zeroize(&mut key);
+        sig
     }
 
-    /// Verifies an Ed25519 signature with the slot's public key.
+    /// Verifies a signature with the slot's public key.
     pub fn verify(&self, name: &str, msg: &[u8], sig: &[u8; 64]) -> Result<(), CryptoError> {
-        let mut seed = self.key_for(name, Algorithm::Ed25519, Usage::VERIFY)?;
-        let public = Ed25519Keypair::from_seed(&seed).public();
-        crate::zeroize(&mut seed);
-        ed25519_verify(&public, msg, sig)
+        let (alg, mut key) = self.key_any(
+            name,
+            &[Algorithm::Ed25519, Algorithm::EcdsaP256],
+            Usage::VERIFY,
+        )?;
+        let result = if alg == Algorithm::EcdsaP256 {
+            EcdsaPrivateKey::from_bytes(&key).and_then(|k| k.public().verify(msg, sig))
+        } else {
+            ed25519_verify(&Ed25519Keypair::from_seed(&key).public(), msg, sig)
+        };
+        crate::zeroize(&mut key);
+        result
     }
 
-    /// Encrypts with a ChaCha20-Poly1305 slot; returns `nonce || ciphertext || tag`.
+    /// Encrypts with a ChaCha20-Poly1305 or AES-256-GCM slot; returns `nonce || ciphertext || tag`.
     pub fn encrypt(
         &self,
         name: &str,
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let mut key = self.key_for(name, Algorithm::ChaCha20Poly1305, Usage::ENCRYPT)?;
-        let nonce = rng::array::<{ chacha::NONCE_LEN }>()?;
+        let (alg, mut key) = self.key_any(
+            name,
+            &[Algorithm::ChaCha20Poly1305, Algorithm::Aes256Gcm],
+            Usage::ENCRYPT,
+        )?;
+        let nonce = rng::array::<12>()?;
         let mut out = nonce.to_vec();
-        out.extend_from_slice(&chacha::seal(&key, &nonce, aad, plaintext));
+        let sealed = if alg == Algorithm::Aes256Gcm {
+            crate::aes::gcm_seal(&key, &nonce, aad, plaintext)
+        } else {
+            Ok(chacha::seal(&key, &nonce, aad, plaintext))
+        };
         crate::zeroize(&mut key);
+        out.extend_from_slice(&sealed?);
         Ok(out)
     }
 
     /// Decrypts the output of [`encrypt`](Self::encrypt).
     pub fn decrypt(&self, name: &str, aad: &[u8], data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut key = self.key_for(name, Algorithm::ChaCha20Poly1305, Usage::DECRYPT)?;
+        let (alg, mut key) = self.key_any(
+            name,
+            &[Algorithm::ChaCha20Poly1305, Algorithm::Aes256Gcm],
+            Usage::DECRYPT,
+        )?;
         let (nonce, sealed) = data
-            .split_first_chunk::<{ chacha::NONCE_LEN }>()
+            .split_first_chunk::<12>()
             .ok_or(CryptoError::AuthenticationFailed)?;
-        let result = chacha::open(&key, nonce, aad, sealed);
+        let result = if alg == Algorithm::Aes256Gcm {
+            crate::aes::gcm_open(&key, nonce, aad, sealed)
+        } else {
+            chacha::open(&key, nonce, aad, sealed)
+        };
         crate::zeroize(&mut key);
         result
     }
@@ -443,7 +508,7 @@ mod tests {
         assert_eq!(ksp.public_key("pkg_signer").unwrap(), public);
         let sig = ksp.sign("pkg_signer", b"package").unwrap();
         ksp.verify("pkg_signer", b"package", &sig).unwrap();
-        ed25519_verify(&public, b"package", &sig).unwrap();
+        ed25519_verify(&public.clone().try_into().unwrap(), b"package", &sig).unwrap();
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -552,9 +617,54 @@ mod tests {
         ksp.define_slot("bob", dh).unwrap();
         ksp.generate("alice").unwrap();
         ksp.generate("bob").unwrap();
-        let ab = ksp.agree("alice", &ksp.public_key("bob").unwrap()).unwrap();
-        let ba = ksp.agree("bob", &ksp.public_key("alice").unwrap()).unwrap();
+        let ab = ksp
+            .agree("alice", &ksp.public_key("bob").unwrap().try_into().unwrap())
+            .unwrap();
+        let ba = ksp
+            .agree("bob", &ksp.public_key("alice").unwrap().try_into().unwrap())
+            .unwrap();
         assert_eq!(ab, ba);
+    }
+
+    #[test]
+    fn ecdsa_and_aes_gcm_slots() {
+        let mut ksp = KeyStorageProvider::in_memory();
+        let ecdsa = SlotPrototype {
+            algorithm: Algorithm::EcdsaP256,
+            usage: Usage::SIGN | Usage::VERIFY,
+            exportable: false,
+            persistent: false,
+        };
+        ksp.define_slot("ecu_identity", ecdsa).unwrap();
+        ksp.generate("ecu_identity").unwrap();
+        let public =
+            crate::p256::EcdsaPublicKey::from_sec1(&ksp.public_key("ecu_identity").unwrap())
+                .unwrap();
+        let sig = ksp.sign("ecu_identity", b"challenge").unwrap();
+        public.verify(b"challenge", &sig).unwrap();
+        ksp.verify("ecu_identity", b"challenge", &sig).unwrap();
+        assert_eq!(
+            ksp.import("ecu_identity", &[0xff; 32]),
+            Err(CryptoError::InvalidKey),
+            "scalar >= n"
+        );
+
+        let gcm = SlotPrototype {
+            algorithm: Algorithm::Aes256Gcm,
+            usage: Usage::ENCRYPT | Usage::DECRYPT,
+            ..ecdsa
+        };
+        ksp.define_slot("storage_key", gcm).unwrap();
+        ksp.generate("storage_key").unwrap();
+        let ct = ksp
+            .encrypt("storage_key", b"per", b"odometer=12345")
+            .unwrap();
+        assert_eq!(
+            ksp.decrypt("storage_key", b"per", &ct).unwrap(),
+            b"odometer=12345"
+        );
+        assert!(ksp.decrypt("storage_key", b"other", &ct).is_err());
+        assert_eq!(ksp.mac("storage_key", b"x"), Err(CryptoError::Unsupported));
     }
 
     #[test]

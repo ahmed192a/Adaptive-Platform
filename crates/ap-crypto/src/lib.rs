@@ -1,8 +1,10 @@
 //! Cryptography for the Adaptive Platform.
 //!
 //! * Primitives: [`sha2`] (SHA-256, SHA-512), [`mac`] (HMAC, HKDF, PBKDF2), [`chacha`]
-//!   (ChaCha20-Poly1305 AEAD) and [`curve25519`] (Ed25519, X25519). Each is checked against the
-//!   RFC test vectors and against an independent implementation in the tests.
+//!   (ChaCha20-Poly1305 AEAD), [`aes`] (AES with GCM, CTR, CBC), [`curve25519`] (Ed25519, X25519),
+//!   [`p256`] (ECDSA P-256) and [`rsa`] (PKCS#1 v1.5 and PSS signatures, key generation). Each is
+//!   checked against published test vectors and against OpenSSL in the tests.
+//! * [`x509`]: certificate parsing and chain validation.
 //! * [`rng`]: random bytes from the operating system.
 //! * [`keyslot`]: the key storage provider: named slots with an algorithm and usage policy,
 //!   persisted encrypted and bound to their policy.
@@ -11,12 +13,16 @@
 //! lookups. They have not had an independent side-channel review; replace them with audited
 //! crates (`RustCrypto`, `ring`) where dependencies are allowed.
 
+pub mod aes;
 pub mod chacha;
 pub mod curve25519;
 pub mod keyslot;
 pub mod mac;
+pub mod p256;
 pub mod rng;
+pub mod rsa;
 pub mod sha2;
+pub mod x509;
 
 use std::fmt;
 
@@ -24,7 +30,7 @@ use ap_core::{AutosarError, DomainId};
 use ap_per::PerError;
 
 /// Errors of the crypto cluster.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
     /// A key is malformed or not usable with the operation.
     InvalidKey,
@@ -50,6 +56,8 @@ pub enum CryptoError {
     Rng(String),
     /// Persisting a slot failed.
     Storage(String),
+    /// A certificate is malformed or does not validate.
+    Certificate(String),
 }
 
 impl fmt::Display for CryptoError {
@@ -67,6 +75,7 @@ impl fmt::Display for CryptoError {
             Self::Unsupported => f.write_str("operation not supported by the algorithm"),
             Self::Rng(e) => write!(f, "random source failed: {e}"),
             Self::Storage(e) => write!(f, "key storage failed: {e}"),
+            Self::Certificate(e) => write!(f, "certificate: {e}"),
         }
     }
 }
@@ -95,6 +104,7 @@ impl AutosarError for CryptoError {
             Self::Unsupported => 10,
             Self::Rng(_) => 11,
             Self::Storage(_) => 12,
+            Self::Certificate(_) => 13,
         }
     }
 }
