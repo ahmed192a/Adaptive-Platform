@@ -63,7 +63,7 @@ corrupted frame becomes a security event.
 ## CAN intrusion detection (SSL model)
 
 `ap-canids` runs the model of *Self-Supervised Masked Message Modeling for Label-Free and Real-Time
-Intrusion Detection on Automotive CAN Bus* (repository `ahmed192a/SSL`) inside the platform, as a sensor
+Intrusion Detection on Automotive CAN Bus* inside the platform, as a sensor
 of the intrusion detection manager. Training stays in PyTorch; inference is safe Rust:
 
 | Step | Where |
