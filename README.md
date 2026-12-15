@@ -113,9 +113,10 @@ doc/             design notes, spec-conformance reports, screenshots and videos
 
 ## The C++ version
 
-The C++17 implementation this project started as lives at the tag
-[`cpp-v1.0`](https://github.com/ahmed192a/Adaptive-Platform/tree/cpp-v1.0), with its CMake build,
-tests and Java tools. It is no longer developed.
+The C++17 implementation this project started as is at commit
+[`338d6795`](https://github.com/ahmed192a/Adaptive-Platform/tree/338d67954457739be255c7ce84e529352ccaafe6),
+the last C++ version of `master`, with its CMake build, tests and Java tools. It is no longer
+developed.
 
 ## License
 
