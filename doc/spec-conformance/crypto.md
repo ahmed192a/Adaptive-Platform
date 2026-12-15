@@ -1,5 +1,10 @@
 # ara::crypto - conformance to AUTOSAR AP Cryptography
 
+> **Written against the C++ implementation.** This audit was done on the C++ code, which `master` no
+> longer contains. File and type names below refer to the last C++ version,
+> [commit 338d6795](https://github.com/ahmed192a/Adaptive-Platform/tree/338d6795). The Rust crate
+> `ap-crypto` has not been re-audited yet; its status is in [rust-rewrite.md](../rust-rewrite.md).
+
 ## Verification basis (read this first)
 
 * **Spec sources.** R25-11 first; its PDF could not be fetched. The **R22-11** SWS Cryptography was reachable but only an

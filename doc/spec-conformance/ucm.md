@@ -1,5 +1,10 @@
 # ara::ucm - conformance to AUTOSAR AP R25-11 (SWS Update and Configuration Management)
 
+> **Written against the C++ implementation.** This audit was done on the C++ code, which `master` no
+> longer contains. File and type names below refer to the last C++ version,
+> [commit 338d6795](https://github.com/ahmed192a/Adaptive-Platform/tree/338d6795). The Rust crate
+> `ap-ucm` has not been re-audited yet; its status is in [rust-rewrite.md](../rust-rewrite.md).
+
 Audited against
 [AUTOSAR_AP_SWS_UpdateAndConfigurationManagement.pdf (R25-11)](https://www.autosar.org/fileadmin/standards/R25-11/AP/AUTOSAR_AP_SWS_UpdateAndConfigurationManagement.pdf)
 and, for requirement text that the R25-11 extract did not contain, the

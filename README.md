@@ -18,7 +18,7 @@ written in safe Rust**: functional clusters, platform processes, tools and a liv
 
 21 crates in safe, `std`-only Rust cover every cluster (including intrusion detection, a firewall and a
 raw data stream), the self-supervised CAN intrusion detector of the SSL paper (`ap-canids`), the
-platform processes, over-the-air updates, the web console, the demos and the `apctl` tool, with 325
+platform processes, over-the-air updates, the web console, the demos and the `apctl` tool, with 326
 tests and an end-to-end platform demo.
 
 Design, the crate-by-crate status and the remaining gaps are in
@@ -97,7 +97,8 @@ The full table, with the matching AUTOSAR cluster for each crate, is in
 Every cluster has a requirement-by-requirement report in [`doc/spec-conformance/`](doc/spec-conformance/).
 Each item is marked *Implemented*, *Partial*, *Missing*, *Deviation* or *Unverified*. **Unverified** means
 the AUTOSAR text for that item could not be read when the audit was done; it is not a claim of
-compliance.
+compliance. The reports were written against the C++ implementation and have not been redone for the
+Rust crates yet.
 
 ## Repository layout
 
@@ -106,15 +107,16 @@ crates/          the Rust workspace (one crate per cluster, plus tools, demos an
 App/Manifests/   machine and execution manifests the platform starts from
 scripts/         rust-platform-demo.sh, the end-to-end platform run CI uses
 Tools/canids/    building and exporting the CAN IDS model
-Tools/demo/      recorders for the demo video
+Tools/demo/      recorder for the demo video
 doc/             design notes, spec-conformance reports, screenshots and videos
 ```
 
 ## The C++ version
 
-The C++17 implementation this project started as lives at the tag
-[`cpp-v1.0`](https://github.com/ahmed192a/Adaptive-Platform/tree/cpp-v1.0), with its CMake build,
-tests and Java tools. It is no longer developed.
+The C++17 implementation this project started as is at commit
+[`338d6795`](https://github.com/ahmed192a/Adaptive-Platform/tree/338d67954457739be255c7ce84e529352ccaafe6),
+the last C++ version of `master`, with its CMake build, tests and Java tools. It is no longer
+developed.
 
 ## License
 

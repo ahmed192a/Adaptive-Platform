@@ -1,5 +1,10 @@
 # ara::tsync - conformance to AUTOSAR AP R25-11 (SWS_TimeSynchronization)
 
+> **Written against the C++ implementation.** This audit was done on the C++ code, which `master` no
+> longer contains. File and type names below refer to the last C++ version,
+> [commit 338d6795](https://github.com/ahmed192a/Adaptive-Platform/tree/338d6795). The Rust crate
+> `ap-tsync` has not been re-audited yet; its status is in [rust-rewrite.md](../rust-rewrite.md).
+
 Source: *AUTOSAR_AP_SWS_TimeSynchronization.pdf*, R25-11 (prefix `SWS_TS_`).
 **Important limitation:** the retrievable R25-11 text contains the functional specification and
 the class/method *names*, but not the section 8 API tables. Signatures, callback types and numeric
