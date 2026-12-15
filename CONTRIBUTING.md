@@ -1,13 +1,18 @@
 # Contributing
 
 ## Build and test
+These are the checks CI runs (`.github/workflows/rust.yml`), all with warnings as errors:
 ```bash
-cmake --preset ci && cmake --build --preset ci -j && ctest --preset ci -j4
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+cargo doc --workspace --no-deps
+cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test
+scripts/rust-platform-demo.sh
 ```
-Other presets: `debug`, `release`, `asan`, `coverage`. New code builds with `-Werror` (`ap::warnings`); legacy code uses `ap::legacy`.
+`rust-toolchain.toml` pins the toolchain CI uses; the code must also build on the MSRV in `Cargo.toml`.
 
 ## Conventions
-- New `ara::` code returns `ara::core::Result<T, E>` (no exceptions across the public API) and has unit tests under `Testing/<cluster>`.
+- Safe Rust only (`unsafe_code` is forbidden) and only the standard library; every crate has unit tests.
 - When an API changes, update its report in `doc/spec-conformance/`. Mark an item *Unverified* if the specification text could not be read; never invent requirement IDs.
-- User-visible features get a dashboard card, one step in `Tools/demo/record_demo.py` and a screenshot (see `doc/demo.md`).
 - Work on a `feature/*` branch and open a pull request into `master`; CI must be green.

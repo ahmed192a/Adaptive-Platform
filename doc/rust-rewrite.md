@@ -1,9 +1,9 @@
 # Rust implementation
 
-Branch `rust/rewrite` implements the platform as a Cargo workspace of 21 crates (about 34 000 lines,
-320 tests) written in safe Rust with only the standard library. The C++ tree is untouched and stays
-as the reference; nothing under `crates/` depends on it except the manifests in `App/Manifests`, which
-both implementations read.
+The platform is a Cargo workspace of 21 crates (about 34 000 lines, 324 tests) written in safe Rust
+with only the standard library. It replaced the C++ implementation on `master`; the last C++ version
+is at the tag `cpp-v1.0`. The manifests in `App/Manifests` come from the C++ tree and are still the
+ones the platform starts from.
 
 [![Rust platform demo](img/rust-platform-demo.gif)](img/rust-platform-demo.mp4)
 
@@ -168,9 +168,3 @@ including feature extraction) and about 70,000 frames/s at stride 10, against bu
 | log / per | DLT `GetLogInfo` and trace status; encrypted storage |
 | CAN IDS | A pre-trained model in the repository (needs a PyTorch run on the Car Hacking or ROAD data, see above); context scoring is slow (60 encoder passes per window) |
 | new clusters | IdsM daemon with a sensor socket and a reporter to a back end; firewall applied to the kernel automatically (`nft -f` needs root); raw data stream over TLS |
-
-## Repository clean-up left to decide
-
-The C++ sources, the CMake build and the Java tools (`Tools/lib`, `Tools/jar`, the `.exe` files) are
-still on this branch. Once the gaps above that matter to you are closed, they can be removed, which
-also removes the binaries listed in `claude/adaptive-platform-plan.md`.
