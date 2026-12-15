@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive Platform console</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d232b; --muted:#6b7480; --line:#e3e6ea; --ok:#1f8a4c; --warn:#b26b00; --bad:#c62828; --accent:#2457c5; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12161b; --card:#1b2128; --ink:#e7ebf0; --muted:#98a2ad; --line:#2b333c; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:baseline; }
+  header h1 { font-size:18px; margin:0; } header span { color:var(--muted); }
+  main { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:16px; padding:16px 24px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  section.wide { grid-column:1 / -1; }
+  section.span2 { grid-column:span 2; } @media (max-width:760px) { section.span2 { grid-column:auto; } }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 10px; }
+  table { width:100%; border-collapse:collapse; } td { padding:3px 0; border-bottom:1px solid var(--line); vertical-align:top; }
+  td:last-child { text-align:right; font-family:ui-monospace, monospace; overflow-wrap:anywhere; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; font-weight:600; }
+  .ok { background:#e3f4ea; color:var(--ok); } .failed { background:#fff1dc; color:var(--warn); } .expired, .bad { background:#fde7e7; color:var(--bad); } .empty { background:var(--line); color:var(--muted); }
+  button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  input { font:inherit; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); width:100%; }
+  .row { display:flex; gap:8px; margin-top:8px; } .row input { flex:1; }
+  pre { margin:0; max-height:260px; overflow:auto; font:12px/1.5 ui-monospace, monospace; }
+  .muted { color:var(--muted); }
+  .row.wrap { flex-wrap:wrap; }
+  .chart { width:100%; height:120px; display:block; margin:6px 0 2px; }
+  .chart .score { fill:none; stroke:var(--accent); stroke-width:1.6; }
+  .chart .thr { stroke:var(--bad); stroke-dasharray:5 4; stroke-width:1.2; }
+  .chart .inj { fill:var(--bad); opacity:.14; }
+  .chart .grid { stroke:var(--line); stroke-width:1; } .chart text { fill:var(--muted); font:11px system-ui; }
+</style>
+</head>
+<body>
+<header><h1>Adaptive Platform</h1><span>Rust console · live</span></header>
+<main>
+  <section><h2>Health management</h2><table id="phm"></table>
+    <div class="row"><button onclick="act('/api/phm/stop')">Stop heartbeat</button><button onclick="act('/api/phm/start')">Restart</button></div></section>
+  <section><h2>Diagnostics (UDS)</h2>
+    <div class="row"><input id="uds" value="22F190" aria-label="UDS request in hex"><button onclick="uds()">Send</button></div>
+    <p class="muted" id="udsout">Response appears here.</p><table id="dtcs"></table></section>
+  <section><h2>Network management</h2><table id="nm"></table></section>
+  <section><h2>Time synchronization</h2><table id="ts"></table></section>
+  <section><h2>Persistency</h2><table id="per"></table>
+    <div class="row"><input id="pk" placeholder="key"><input id="pv" placeholder="value"><button onclick="per()">Store</button></div></section>
+  <section><h2>Key slots</h2><table id="keys"></table></section>
+  <section><h2>Software update (UCM)</h2><div id="ucm" class="muted">Not connected (start with --ucm).</div></section>
+  <section><h2>Execution management</h2><div id="em" class="muted">Not connected (start with --em-control).</div></section>
+  <section id="fwcard" class="span2"><h2>Firewall</h2><table id="fw"></table>
+    <div class="row"><button onclick="probe('someip')">SOME/IP-SD</button><button onclick="probe('telnet')">Telnet attempt</button><button onclick="probe('scan')">Port scan</button><button onclick="probe('doip')">DoIP</button></div>
+    <div class="row"><button onclick="act('/api/fw/state?state=Running')">Running rules</button><button onclick="act('/api/fw/state?state=Workshop')">Workshop rules</button></div>
+    <p class="muted" id="fwout"></p><details><summary class="muted">nftables script</summary><pre id="nft"></pre></details></section>
+  <section id="idsmcard" class="span2"><h2>Intrusion detection (IdsM)</h2><table id="idsm"></table><table id="qsev"></table></section>
+  <section id="cancard" class="span2"><h2>CAN intrusion detection (self-supervised Transformer)</h2>
+    <svg id="canchart" class="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Window score over the last 15 seconds"></svg>
+    <table id="can"></table>
+    <div class="row wrap"><button onclick="canAttack('gear')">Gear spoofing</button><button onclick="canAttack('rpm')">RPM spoofing</button><button onclick="canAttack('dos')">DoS</button><button onclick="canAttack('fuzzy')">Fuzzy</button><button onclick="canAttack('masquerade')">Masquerade</button></div>
+    <p class="muted" id="canout">Attacks last 4 s. The window score is the Mahalanobis distance of the encoder's embedding from normal traffic.</p></section>
+  <section id="replaycard" class="span2" hidden><h2>Recorded vehicle traffic (ROAD dataset, pre-trained model)</h2>
+    <svg id="replaychart" class="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Context score of the replayed capture, with the windows that hold injected frames shaded"></svg>
+    <table id="replay"></table>
+    <div class="row wrap" id="replaybtns"></div>
+    <p class="muted" id="replayout">Real CAN traffic of a vehicle from the ROAD dataset (Verma et al., CC BY 4.0), replayed in real time. Shaded: windows that hold injected frames, from the dataset's labels. The score is the larger of the standardized masked-ID likelihood and byte reconstruction error of the pre-trained encoder.</p></section>
+  <section id="rdscard"><h2>Raw data stream</h2><table id="rds"></table>
+    <div class="row"><button onclick="act('/api/rds/corrupt')">Inject a corrupted frame</button></div></section>
+  <section class="wide"><h2>Live log</h2><pre id="log"></pre></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const rows = (el, list) => { $(el).innerHTML = list.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join(''); };
+const pill = (s, cls = s) => `<span class="pill ${esc(cls)}">${esc(s)}</span>`;
+async function act(path, body) {
+  const r = await fetch(path, { method: 'POST', body: body || '' });
+  const j = await r.json(); refresh(); return j.ok ?? ('error: ' + j.error);
+}
+async function uds() { $('udsout').textContent = await act('/api/diag', $('uds').value); }
+async function probe(kind) { $('fwout').textContent = await act(`/api/fw/probe?kind=${kind}`); }
+async function canAttack(kind) { $('canout').textContent = await act(`/api/canids/attack?kind=${kind}`); }
+function canChart(c) {
+  const W = 600, H = 120, lo = 1, hi = 4.5;   // log10 of the score
+  const y = v => H - 14 - (Math.min(hi, Math.max(lo, Math.log10(Math.max(v, 1)))) - lo) / (hi - lo) * (H - 22);
+  const n = 150, pts = c.history.map((v, i) => `${(W * (i + n - c.history.length) / (n - 1)).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const t = y(c.threshold);
+  const grid = [10, 100, 1000, 10000].map(v => `<line class="grid" x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}"/><text x="4" y="${y(v) - 3}">${v}</text>`).join('');
+  $('canchart').innerHTML = grid + `<line class="thr" x1="0" x2="${W}" y1="${t}" y2="${t}"/><text x="${W - 4}" y="${t - 4}" text-anchor="end">threshold ${c.threshold.toFixed(0)}</text>` +
+    `<polyline class="score" points="${pts}"/><text x="${W - 4}" y="${H - 2}" text-anchor="end">last 15 s</text>`;
+}
+async function replay(name) { $('replayout').textContent = await act(name ? `/api/canreplay/play?name=${encodeURIComponent(name)}` : '/api/canreplay/stop'); }
+function replayChart(c) {
+  const W = 600, H = 120, n = 300, h = c.history, vals = h.map(p => p[0]);
+  const hi = Math.max(c.threshold * 2, 1, ...vals), lo = Math.min(-2, ...vals);
+  const y = v => H - 14 - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo) * (H - 22), x = i => W * i / (n - 1);
+  const shade = h.map((p, i) => p[1] ? `<rect class="inj" x="${x(i).toFixed(1)}" y="0" width="${(W / (n - 1) + 0.6).toFixed(1)}" height="${H - 14}"/>` : '').join('');
+  const t = y(c.threshold), zero = y(0);
+  $('replaychart').innerHTML = shade + `<line class="grid" x1="0" x2="${W}" y1="${zero}" y2="${zero}"/><line class="thr" x1="0" x2="${W}" y1="${t}" y2="${t}"/><text x="${W - 4}" y="${t - 4}" text-anchor="end">threshold ${c.threshold.toFixed(2)}</text>` +
+    `<polyline class="score" points="${h.map((p, i) => `${x(i).toFixed(1)},${y(p[0]).toFixed(1)}`).join(' ')}"/><text x="${W - 4}" y="${H - 2}" text-anchor="end">${c.position.toFixed(0)} of ${c.seconds.toFixed(0)} s</text>`;
+}
+async function per() { await act(`/api/per?key=${encodeURIComponent($('pk').value)}&value=${encodeURIComponent($('pv').value)}`); }
+async function refresh() {
+  const s = await (await fetch('/api/status')).json();
+  const remote = Array.isArray(s.phm_daemon) ? s.phm_daemon.flatMap(e => e.supervisions.map(x => [`${esc(e.entity)} · ${esc(x.name)} (ap-phm)`, e.active ? pill(x.status) : pill('inactive', '')])) : [];
+  rows('phm', [['Global status', pill(s.phm.global)], ['Heartbeat supervision', pill(s.phm.heartbeat)], ['Reporting', s.phm.reporting ? 'yes' : 'no'], ...remote]);
+  rows('dtcs', s.diag.dtcs.map(d => [`DTC ${esc(d.code)}`, `status ${esc(d.status)} · seen in ${esc(d.occurrences)} cycle(s)`]));
+  $('nm').innerHTML = s.nm.map((st, i) => `<tr><td>Node ${i + 1}</td><td>${esc(st)} <button onclick="act('/api/nm/request?node=${i + 1}')">request</button> <button onclick="act('/api/nm/release?node=${i + 1}')">release</button></td></tr>`).join('');
+  const t = s.tsync.time ? new Date(s.tsync.time * 1000).toISOString() : '—';
+  rows('ts', [['Global time', t], ['Synchronized', s.tsync.synchronized], ['Timeout', s.tsync.timeout], ['Time leap', s.tsync.leap], ['Rate deviation', s.tsync.rate_ppm.toFixed(1) + ' ppm']]);
+  rows('per', s.per.map(e => [esc(e.key), esc(e.value)]));
+  $('keys').innerHTML = s.keys.map(k => `<tr><td>${esc(k.slot)} ${pill(k.state, k.state === 'loaded' ? 'ok' : k.state === 'corrupted' ? 'bad' : 'empty')} <button onclick="act('/api/keys/generate?slot=${esc(k.slot)}')">generate</button></td><td>${esc(k.public.slice(0, 12))}${k.public ? '…' : ''}</td></tr>`).join('');
+  rows('fw', [['Rule set', pill(s.fw.state, 'ok')], ['Packets dropped', s.fw.dropped], ...s.fw.rules.map(r => [`${esc(r.name)} ${pill(r.action, r.action === 'accept' ? 'ok' : 'bad')}`, `${r.hits} hit(s)`])]);
+  $('nft').textContent = s.fw.nft;
+  rows('idsm', s.idsm.stats.map(t => [esc(t.name), `${t.reported} reported · ${t.qualified} qualified · ${t.dropped} filtered`]));
+  rows('qsev', s.idsm.events.length ? s.idsm.events.map(e => [`${pill('QSEv', 'bad')} ${esc(e.name)} ×${e.count}`, esc(e.context)]) : [['<span class="muted">No qualified security events</span>', '']]);
+  if (s.rds) rows('rds', [['Endpoint', esc(s.rds.endpoint)], ['Frames received', s.rds.frames], ['Throughput', s.rds.rate.toFixed(2) + ' MB/s'], ['Data', s.rds.megabytes.toFixed(1) + ' MB'], ['Checksum errors', s.rds.errors ? pill(String(s.rds.errors), 'bad') : pill('0', 'ok')]]);
+  if (s.canids) {
+    const c = s.canids;
+    canChart(c);
+    rows('can', [
+      ['Model', `${esc(c.model)} · ${c.parameters.toLocaleString()} parameters · ${c.pretrained ? 'pre-trained (MMM)' : 'untrained control'}`],
+      ['Bus', `${Math.round(c.rate).toLocaleString()} frames/s · ${c.windows.toLocaleString()} windows scored`],
+      ['Window score', `${c.peak.toFixed(0)} (threshold ${c.threshold.toFixed(0)})`],
+      ['State', c.alarm ? pill('ANOMALY', 'bad') : pill('normal', 'ok')],
+      ['Injected attack', c.attack ? pill(c.attack, 'failed') : '<span class="muted">none</span>'],
+      ['Alarms', c.episodes]]);
+  }
+  if (s.canreplay) {
+    const c = s.canreplay;
+    $('replaycard').hidden = false;
+    if (!$('replaybtns').childElementCount) {
+      $('replaybtns').innerHTML = c.captures.map(k => `<button onclick="replay('${esc(k.name)}')">${esc(k.title)} (${k.seconds.toFixed(0)} s)</button>`).join('') + '<button onclick="replay()">Stop</button>';
+    }
+    replayChart(c);
+    rows('replay', [
+      ['Model', `${esc(c.model)} · ${esc(c.scoring)} score`],
+      ['Capture', c.capture ? `${esc(c.capture)} · ${c.playing ? 'playing' : 'finished'} · ${c.frames.toLocaleString()} frames` : '<span class="muted">choose a capture below</span>'],
+      ['Window score', `${c.score.toFixed(2)} (threshold ${c.threshold.toFixed(2)})`],
+      ['State', c.alarm ? pill('ANOMALY', 'bad') : pill('normal', 'ok')],
+      ['Injected frames in the window (label)', c.injected ? pill('yes', 'failed') : '<span class="muted">no</span>'],
+      ['Result so far', `alarms in ${c.hits} of ${c.attack_windows} windows with injected frames · false alarms in ${c.false_alarms} of ${c.normal_windows} attack-free windows`]]);
+  }
+  if (s.ucm) {
+    $('ucm').innerHTML = `<p>State: <b>${esc(s.ucm.state)}</b></p><table>` + (s.ucm.clusters.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.version)} ${pill(c.state, c.state === 'present' ? 'ok' : 'failed')}</td></tr>`).join('') || '<tr><td>No clusters installed</td><td></td></tr>') + '</table>';
+  }
+  if (s.em) {
+    $('em').innerHTML = '<table>' + Object.entries(s.em.groups).map(([g, m]) => `<tr><td>${esc(g)}</td><td>${esc(m)} <button onclick="act('/api/em?fg=${esc(g)}&mode=on')">on</button> <button onclick="act('/api/em?fg=${esc(g)}&mode=off')">off</button></td></tr>`).join('') + `</table><p class="muted">Running: ${esc(s.em.running.join(', ') || 'none')}</p>`;
+  }
+}
+const ev = new EventSource('/api/log');
+ev.onmessage = e => { const l = $('log'); l.textContent += e.data + '\n'; l.scrollTop = l.scrollHeight; };
+refresh(); setInterval(refresh, 1000);
+</script>
+</body>
+</html>

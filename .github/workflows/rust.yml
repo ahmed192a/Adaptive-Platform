@@ -1,0 +1,50 @@
+name: rust
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0   # keep in step with rust-toolchain.toml
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
+      - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  platform:
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0   # keep in step with rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release -p ap-diag --bin ap-uds-tester -- --self-test
+      - run: scripts/rust-platform-demo.sh "$RUNNER_TEMP/ap-rust-platform"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-logs
+          path: ${{ runner.temp }}/ap-rust-platform/*.log
+
+  msrv:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.85"     # rust-toolchain.toml would otherwise select 1.100.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo check --workspace

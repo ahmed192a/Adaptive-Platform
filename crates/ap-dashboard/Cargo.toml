@@ -1,0 +1,30 @@
+[package]
+name = "ap-dashboard"
+description = "Web console hosting demo instances of the clusters and controlling execution management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ap-canids.workspace = true
+ap-core.workspace = true
+ap-com.workspace = true
+ap-crypto.workspace = true
+ap-diag.workspace = true
+ap-exec.workspace = true
+ap-fw.workspace = true
+ap-http.workspace = true
+ap-idsm.workspace = true
+ap-log.workspace = true
+ap-nm.workspace = true
+ap-per.workspace = true
+ap-phm.workspace = true
+ap-rds.workspace = true
+ap-tsync.workspace = true
+ap-ucm.workspace = true
+
+[lints]
+workspace = true
