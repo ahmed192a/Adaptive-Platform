@@ -1,5 +1,10 @@
 # ara::per — conformance with AUTOSAR AP SWS Persistency
 
+> **Written against the C++ implementation.** This audit was done on the C++ code, which `master` no
+> longer contains. File and type names below refer to the last C++ version,
+> [commit 338d6795](https://github.com/ahmed192a/Adaptive-Platform/tree/338d6795). The Rust crate
+> `ap-per` has not been re-audited yet; its status is in [rust-rewrite.md](../rust-rewrite.md).
+
 **References actually retrieved during this audit** (autosar.org):
 
 * `AUTOSAR_AP_SWS_Persistency` **R24-11** — chapters 1–7.2.4 only (error handling, `PerErrc` table

@@ -1,5 +1,10 @@
 # ara::core — conformance to AUTOSAR Adaptive Platform R25-11 (SWS_Core)
 
+> **Written against the C++ implementation.** This audit was done on the C++ code, which `master` no
+> longer contains. File and type names below refer to the last C++ version,
+> [commit 338d6795](https://github.com/ahmed192a/Adaptive-Platform/tree/338d6795). The Rust crate
+> `ap-core` has not been re-audited yet; its status is in [rust-rewrite.md](../rust-rewrite.md).
+
 Audit of `src/ara/core` against `AUTOSAR_AP_SWS_Core`.
 
 ## Source of truth and its limits

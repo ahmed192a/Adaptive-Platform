@@ -97,7 +97,8 @@ The full table, with the matching AUTOSAR cluster for each crate, is in
 Every cluster has a requirement-by-requirement report in [`doc/spec-conformance/`](doc/spec-conformance/).
 Each item is marked *Implemented*, *Partial*, *Missing*, *Deviation* or *Unverified*. **Unverified** means
 the AUTOSAR text for that item could not be read when the audit was done; it is not a claim of
-compliance.
+compliance. The reports were written against the C++ implementation and have not been redone for the
+Rust crates yet.
 
 ## Repository layout
 
@@ -106,7 +107,7 @@ crates/          the Rust workspace (one crate per cluster, plus tools, demos an
 App/Manifests/   machine and execution manifests the platform starts from
 scripts/         rust-platform-demo.sh, the end-to-end platform run CI uses
 Tools/canids/    building and exporting the CAN IDS model
-Tools/demo/      recorders for the demo video
+Tools/demo/      recorder for the demo video
 doc/             design notes, spec-conformance reports, screenshots and videos
 ```
 

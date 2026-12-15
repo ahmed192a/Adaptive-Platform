@@ -1,5 +1,10 @@
 # ara::log — conformance with AUTOSAR AP SWS Log and Trace
 
+> **Written against the C++ implementation.** This audit was done on the C++ code, which `master` no
+> longer contains. File and type names below refer to the last C++ version,
+> [commit 338d6795](https://github.com/ahmed192a/Adaptive-Platform/tree/338d6795). The Rust crate
+> `ap-log` has not been re-audited yet; its status is in [rust-rewrite.md](../rust-rewrite.md).
+
 **Reference:** `AUTOSAR_AP_SWS_LogAndTrace` **R25-11** (fetched from autosar.org; the
 excerpt available to this audit omitted the enumerator tables of chapter 8).
 Requirement IDs below are only those that appeared in the retrieved text.
