@@ -9,7 +9,6 @@ rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/ahmed192a/Adaptive-Platform"
 authors = ["ahmed192a"]
-description = "AUTOSAR Adaptive Platform for Linux, written in safe Rust"
 
 [workspace.dependencies]
 ap-core = { path = "crates/ap-core" }
@@ -25,7 +24,6 @@ ap-crypto = { path = "crates/ap-crypto" }
 ap-sm = { path = "crates/ap-sm" }
 ap-http = { path = "crates/ap-http" }
 ap-ucm = { path = "crates/ap-ucm" }
-ap-ota = { path = "crates/ap-ota" }
 ap-idsm = { path = "crates/ap-idsm" }
 ap-fw = { path = "crates/ap-fw" }
 ap-rds = { path = "crates/ap-rds" }
