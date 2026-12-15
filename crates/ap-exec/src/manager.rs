@@ -566,7 +566,8 @@ mod tests {
         let (em, _) = manager();
         assert_eq!(em.state("MachineFG"), Some("off"));
         assert_eq!(em.state("FG_1"), Some("off"));
-        assert!(em.running().is_empty());
+        let running = em.running();
+        assert!(running.is_empty(), "{running:?}");
         assert!(em.is_machine_off());
     }
 
@@ -625,7 +626,8 @@ mod tests {
         let (mut em, world) = manager();
         world.borrow_mut().refuse.push("SD".into());
         let t = em.set_state("MachineFG", "Starting-up").unwrap();
-        assert!(t.started.is_empty());
+        let started = &t.started;
+        assert!(started.is_empty(), "{started:?}");
         assert_eq!(t.failed.len(), 1);
         assert_eq!(t.failed[0].0, "SD");
         // The next state change retries it.
@@ -639,7 +641,8 @@ mod tests {
         let (mut em, world) = manager();
         em.set_state("MachineFG", "Running").unwrap();
         em.set_state("FG_1", "on").unwrap();
-        assert!(em.poll().is_empty());
+        let events = em.poll();
+        assert!(events.is_empty(), "{events:?}");
 
         world.borrow_mut().exits.insert(
             "SD".into(),
@@ -670,8 +673,10 @@ mod tests {
             ],
             "events are reported in process-name order"
         );
-        assert!(em.running().is_empty());
-        assert!(em.poll().is_empty());
+        let running = em.running();
+        assert!(running.is_empty(), "{running:?}");
+        let events = em.poll();
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]
@@ -682,7 +687,8 @@ mod tests {
         em.set_state("MachineFG", "Running").unwrap();
         assert_eq!(em.execution_state("SD"), Some(ExecutionState::Starting));
         clock.advance(Duration::from_millis(400));
-        assert!(em.poll().is_empty());
+        let events = em.poll();
+        assert!(events.is_empty(), "{events:?}");
         em.report_running("SD").unwrap();
         assert_eq!(em.execution_state("SD"), Some(ExecutionState::Running));
         clock.advance(Duration::from_secs(5));
@@ -710,7 +716,8 @@ mod tests {
                 },
             ]
         );
-        assert!(em.running().is_empty());
+        let running = em.running();
+        assert!(running.is_empty(), "{running:?}");
         assert_eq!(
             world.borrow().log.last().map(String::as_str),
             Some("stop SD")

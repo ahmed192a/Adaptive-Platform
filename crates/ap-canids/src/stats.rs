@@ -422,6 +422,7 @@ mod par_tests {
             par_map(&v, |x| x * 2),
             v.iter().map(|x| x * 2).collect::<Vec<_>>()
         );
-        assert!(par_map(&[] as &[u64], |x| *x).is_empty());
+        let out = par_map(&[] as &[u64], |x| *x);
+        assert!(out.is_empty(), "{out:?}");
     }
 }

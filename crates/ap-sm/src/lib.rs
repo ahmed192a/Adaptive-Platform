@@ -538,7 +538,8 @@ mod tests {
             sm.on_execution_error("p", "FG_3"),
             Outcome::Skipped(_)
         ));
-        assert!(log(&em).is_empty());
+        let calls = log(&em);
+        assert!(calls.is_empty(), "{calls:?}");
         sm.on_execution_error("p", "FG_4");
         assert_eq!(log(&em), ["MachineFG/restart"]);
     }

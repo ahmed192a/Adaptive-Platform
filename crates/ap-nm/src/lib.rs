@@ -652,7 +652,8 @@ mod tests {
         };
         let mut gw = Coordinator::new(vec![channel(0x10), channel(0x20)]);
         let mut remote = channel(1); // a node on bus 0
-        assert!(gw.poll().is_empty());
+        let events = gw.poll();
+        assert!(events.is_empty(), "{events:?}");
 
         remote.network_request();
         let mut sent_on_bus1 = false;

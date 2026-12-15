@@ -551,7 +551,8 @@ mod tests {
         for _ in 0..3 {
             m.handle(&cp("worker", 1)).unwrap();
             clock.advance(100 * MS);
-            assert!(m.tick().is_empty());
+            let actions = m.tick();
+            assert!(actions.is_empty(), "{actions:?}");
         }
         clock.advance(100 * MS);
         assert!(m.tick().is_empty(), "one failed cycle is tolerated");

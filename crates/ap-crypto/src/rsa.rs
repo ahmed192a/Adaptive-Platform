@@ -95,9 +95,8 @@ impl BigUint {
     fn sub(&self, o: &Self) -> Self {
         let mut out = Vec::with_capacity(self.0.len());
         let mut borrow = 0u128;
-        for i in 0..self.0.len() {
-            let d =
-                u128::from(self.0[i]).wrapping_sub(u128::from(*o.0.get(i).unwrap_or(&0)) + borrow);
+        for (i, &a) in self.0.iter().enumerate() {
+            let d = u128::from(a).wrapping_sub(u128::from(*o.0.get(i).unwrap_or(&0)) + borrow);
             out.push(d as u64);
             borrow = d >> 127;
         }
@@ -266,10 +265,9 @@ impl std::fmt::Debug for RsaPrivateKey {
 
 impl Drop for RsaPrivateKey {
     fn drop(&mut self) {
-        for w in &mut self.d.0 {
-            *w = 0;
-        }
+        self.d.0.fill(0);
         std::hint::black_box(&self.d);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 

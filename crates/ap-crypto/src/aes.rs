@@ -168,7 +168,7 @@ impl Aes {
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         let n = self.rounds();
         Self::add_round_key(block, &self.round_keys[0]);
-        for round in 1..=n {
+        for (round, key) in self.round_keys.iter().enumerate().take(n + 1).skip(1) {
             for b in block.iter_mut() {
                 *b = sbox(*b);
             }
@@ -176,7 +176,7 @@ impl Aes {
             if round != n {
                 Self::mix_columns(block);
             }
-            Self::add_round_key(block, &self.round_keys[round]);
+            Self::add_round_key(block, key);
         }
     }
 

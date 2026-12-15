@@ -999,7 +999,8 @@ pub(crate) mod tests {
         assert_eq!(w[0].ids, [3, 2], "sorted by time: ID 2 first");
         assert_eq!((w[0].attack, w[1].attack), (Some(true), Some(false)));
         assert_eq!(w[1].ids[1], 0, "unknown ID");
-        assert!(windows(&frames, &v, 4, 1).is_empty());
+        let ws = windows(&frames, &v, 4, 1);
+        assert!(ws.is_empty(), "{ws:?}");
     }
 
     #[test]

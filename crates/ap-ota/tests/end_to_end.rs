@@ -104,7 +104,8 @@ fn packages_signed_by_an_unknown_key_are_refused() {
         update_once(&url, &proxy, &cache, T),
         Err(OtaError::Ucm(_))
     ));
-    assert!(proxy.get_sw_cluster_info().unwrap().is_empty());
+    let clusters = proxy.get_sw_cluster_info().unwrap();
+    assert!(clusters.is_empty(), "{clusters:?}");
 }
 
 #[test]

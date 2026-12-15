@@ -636,6 +636,7 @@ mod tests {
             rx.poll(Duration::from_secs(2)).unwrap()[..],
             [SdEvent::Ignored(_)]
         ));
-        assert!(rx.poll(Duration::from_millis(20)).unwrap().is_empty());
+        let got = rx.poll(Duration::from_millis(20)).unwrap();
+        assert!(got.is_empty(), "{got:?}");
     }
 }
