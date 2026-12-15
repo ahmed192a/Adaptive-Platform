@@ -151,6 +151,29 @@ impl Ord for BigUint {
     }
 }
 
+/// Overwrites limbs that held secret values, the same way as [`crate::zeroize`].
+fn wipe_limbs(limbs: &mut [u64]) {
+    limbs.fill(0);
+    std::hint::black_box(&limbs);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A secret intermediate value (a prime factor, φ, …) that is wiped when dropped.
+struct Wiped(BigUint);
+
+impl std::ops::Deref for Wiped {
+    type Target = BigUint;
+    fn deref(&self) -> &BigUint {
+        &self.0
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe_limbs(&mut self.0.0);
+    }
+}
+
 /// Montgomery arithmetic modulo an odd `m`.
 struct Mont {
     m: Vec<u64>,
@@ -217,7 +240,11 @@ impl Mont {
             borrow = d >> 127;
         }
         let use_r = 0u64.wrapping_sub(u64::from(t[n] != 0) | (borrow as u64 ^ 1));
-        (0..n).map(|j| (r[j] & use_r) | (t[j] & !use_r)).collect()
+        let out = (0..n).map(|j| (r[j] & use_r) | (t[j] & !use_r)).collect();
+        // With a private exponent, every intermediate product is secret.
+        wipe_limbs(&mut t);
+        wipe_limbs(&mut r);
+        out
     }
 
     /// `base^exp mod m` for `base < m`.
@@ -225,21 +252,28 @@ impl Mont {
         let n = self.m.len();
         let mut b = base.0.clone();
         b.resize(n, 0);
-        let bm = self.mul(&b, &self.r2);
+        let mut bm = self.mul(&b, &self.r2);
+        wipe_limbs(&mut b);
         let mut one = vec![0u64; n];
         one[0] = 1;
         let mut acc = self.mul(&one, &self.r2);
         for i in (0..exp.bits().max(1)).rev() {
-            acc = self.mul(&acc, &acc);
-            let with = self.mul(&acc, &bm);
+            let mut sq = self.mul(&acc, &acc);
+            wipe_limbs(&mut acc);
+            let mut with = self.mul(&sq, &bm);
             let mask = 0u64.wrapping_sub(u64::from(exp.bit(i)));
-            acc = acc
+            acc = sq
                 .iter()
                 .zip(&with)
                 .map(|(a, w)| (w & mask) | (a & !mask))
                 .collect();
+            wipe_limbs(&mut sq);
+            wipe_limbs(&mut with);
         }
-        BigUint::normalized(self.mul(&acc, &one))
+        let out = BigUint::normalized(self.mul(&acc, &one));
+        wipe_limbs(&mut acc);
+        wipe_limbs(&mut bm);
+        out
     }
 }
 
@@ -452,6 +486,7 @@ fn random_prime(bits: usize, e: u64) -> Result<BigUint, CryptoError> {
             *b |= 1;
         }
         let p = BigUint::from_be_bytes(&buf);
+        crate::zeroize(&mut buf);
         if p.sub(&BigUint::from_u64(1)).rem_u64(e) != 0 && is_probable_prime(&p, 24)? {
             return Ok(p);
         }
@@ -468,14 +503,15 @@ impl RsaPrivateKey {
             ));
         }
         loop {
-            let p = random_prime(bits / 2, E)?;
-            let q = random_prime(bits / 2, E)?;
-            if p == q {
+            let p = Wiped(random_prime(bits / 2, E)?);
+            let q = Wiped(random_prime(bits / 2, E)?);
+            if *p == *q {
                 continue;
             }
             let one = BigUint::from_u64(1);
             let n = p.mul(&q);
-            let phi = p.sub(&one).mul(&q.sub(&one));
+            let (p1, q1) = (Wiped(p.sub(&one)), Wiped(q.sub(&one)));
+            let phi = Wiped(p1.mul(&q1));
             // d = (1 + k·φ) / e with k chosen so the division is exact.
             let r = phi.rem_u64(E);
             let Some(k) =
@@ -483,7 +519,8 @@ impl RsaPrivateKey {
             else {
                 continue;
             };
-            let d = one.add(&BigUint::from_u64(k).mul(&phi)).div_u64(E);
+            let k_phi = Wiped(BigUint::from_u64(k).mul(&phi));
+            let d = Wiped(one.add(&k_phi)).div_u64(E);
             return Ok(Self {
                 public: RsaPublicKey {
                     n,
