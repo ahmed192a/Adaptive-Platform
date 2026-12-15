@@ -319,6 +319,9 @@ impl ControlServer {
 impl Drop for ControlServer {
     /// Gives replies that are still being written (such as the one to the request that shut the
     /// machine down) a moment to reach their clients, then removes the socket file.
+    ///
+    /// Drop the [`Command`] receiver first: a request that arrives later then gets an error reply
+    /// at once instead of keeping this wait busy until the grace period ends.
     fn drop(&mut self) {
         let (count, done) = &*self.in_flight;
         let pending = count.lock().unwrap_or_else(PoisonError::into_inner);
@@ -566,6 +569,18 @@ mod tests {
 
         // With nothing in flight, dropping does not wait for the grace period.
         let (server, _commands) = ControlServer::bind(&path).unwrap();
+        let started = std::time::Instant::now();
+        drop(server);
+        assert!(started.elapsed() < REPLY_GRACE);
+    }
+
+    #[test]
+    fn requests_after_the_receiver_is_dropped_do_not_delay_the_drop() {
+        let path = std::env::temp_dir().join(format!("ap-exec-late-{}.sock", std::process::id()));
+        let (server, commands) = ControlServer::bind(&path).unwrap();
+        drop(commands);
+        let mut client = StateClient::connect(&path).unwrap();
+        assert!(client.set_state("MachineFG", "Running").is_err());
         let started = std::time::Instant::now();
         drop(server);
         assert!(started.elapsed() < REPLY_GRACE);

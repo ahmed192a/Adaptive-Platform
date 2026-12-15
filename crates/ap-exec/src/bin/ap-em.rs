@@ -257,8 +257,13 @@ fn run(args: &Args, log: &Logger) -> Result<(), String> {
         was_up |= !em.is_machine_off();
         report_events(&mut em, log, control.as_ref());
     }
+    // Refuse requests that arrive from now on, so they are answered at once ("execution manager
+    // did not answer") instead of holding the control server's drop for its grace period.
+    drop(rx);
     let stopped = em.shutdown();
     log.info(format_args!("terminated; stopped {stopped:?}"));
+    // Lets the reply to the request that turned the machine off reach its client.
+    drop(control);
     Ok(())
 }
 
