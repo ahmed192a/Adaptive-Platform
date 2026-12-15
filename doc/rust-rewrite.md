@@ -1,6 +1,6 @@
 # Rust implementation
 
-The platform is a Cargo workspace of 21 crates (about 34 000 lines, 324 tests) written in safe Rust
+The platform is a Cargo workspace of 21 crates (about 34 000 lines, 325 tests) written in safe Rust
 with only the standard library. It replaced the C++ implementation on `master`; the last C++ version
 is at the tag `cpp-v1.0`. The manifests in `App/Manifests` come from the C++ tree and are still the
 ones the platform starts from.

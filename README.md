@@ -18,7 +18,7 @@ written in safe Rust**: functional clusters, platform processes, tools and a liv
 
 21 crates in safe, `std`-only Rust cover every cluster (including intrusion detection, a firewall and a
 raw data stream), the self-supervised CAN intrusion detector of the SSL paper (`ap-canids`), the
-platform processes, over-the-air updates, the web console, the demos and the `apctl` tool, with 324
+platform processes, over-the-air updates, the web console, the demos and the `apctl` tool, with 325
 tests and an end-to-end platform demo.
 
 Design, the crate-by-crate status and the remaining gaps are in

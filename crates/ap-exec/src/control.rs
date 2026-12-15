@@ -22,7 +22,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -246,11 +246,36 @@ pub struct Command {
 
 type Subscribers = Arc<Mutex<Vec<UnixStream>>>;
 
+/// Requests whose reply has not been written back to the client yet.
+type InFlight = Arc<(Mutex<usize>, Condvar)>;
+
+/// Counts one request as in flight until it is dropped, after its reply is written.
+struct InFlightGuard<'a>(&'a InFlight);
+
+impl<'a> InFlightGuard<'a> {
+    fn new(in_flight: &'a InFlight) -> Self {
+        *in_flight.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self(in_flight)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let (count, done) = &**self.0;
+        *count.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        done.notify_all();
+    }
+}
+
+/// How long dropping the server waits for replies that are still being written.
+const REPLY_GRACE: Duration = Duration::from_secs(2);
+
 /// The server side: accepts clients and forwards their requests as [`Command`]s.
 #[derive(Debug)]
 pub struct ControlServer {
     path: PathBuf,
     subscribers: Subscribers,
+    in_flight: InFlight,
 }
 
 impl ControlServer {
@@ -263,14 +288,22 @@ impl ControlServer {
         let listener = UnixListener::bind(&path)?;
         let (tx, rx) = mpsc::channel();
         let subscribers: Subscribers = Arc::default();
-        let subs = Arc::clone(&subscribers);
+        let in_flight: InFlight = Arc::default();
+        let (subs, flight) = (Arc::clone(&subscribers), Arc::clone(&in_flight));
         thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let (tx, subs) = (tx.clone(), Arc::clone(&subs));
-                thread::spawn(move || serve(stream, &tx, &subs));
+                let (tx, subs, flight) = (tx.clone(), Arc::clone(&subs), Arc::clone(&flight));
+                thread::spawn(move || serve(stream, &tx, &subs, &flight));
             }
         });
-        Ok((Self { path, subscribers }, rx))
+        Ok((
+            Self {
+                path,
+                subscribers,
+                in_flight,
+            },
+            rx,
+        ))
     }
 
     /// Sends `n` to every subscriber, dropping those that disconnected.
@@ -284,16 +317,26 @@ impl ControlServer {
 }
 
 impl Drop for ControlServer {
+    /// Gives replies that are still being written (such as the one to the request that shut the
+    /// machine down) a moment to reach their clients, then removes the socket file.
     fn drop(&mut self) {
+        let (count, done) = &*self.in_flight;
+        let pending = count.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            done.wait_timeout_while(pending, REPLY_GRACE, |n| *n > 0)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn serve(stream: UnixStream, tx: &Sender<Command>, subs: &Subscribers) {
+fn serve(stream: UnixStream, tx: &Sender<Command>, subs: &Subscribers, in_flight: &InFlight) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        // Counted from before the request reaches the execution manager until its reply is written.
+        let _in_flight = InFlightGuard::new(in_flight);
         let reply = match Request::parse(&line) {
             Ok(Request::Subscribe) => {
                 if writer.write_all(b"OK\n").is_ok() {
@@ -492,6 +535,33 @@ mod tests {
             Reply::Running(vec!["a".into(), "b".into()])
         );
         assert_eq!(Reply::parse("ERR no way"), Reply::Err("no way".into()));
+    }
+
+    #[test]
+    fn dropping_the_server_waits_for_replies_being_written() {
+        let path = std::env::temp_dir().join(format!("ap-exec-drain-{}.sock", std::process::id()));
+        let (server, _commands) = ControlServer::bind(&path).unwrap();
+        let in_flight = Arc::clone(&server.in_flight);
+        let (held, release) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let _guard = InFlightGuard::new(&in_flight);
+            held.send(()).unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        release.recv().unwrap();
+        let started = std::time::Instant::now();
+        drop(server);
+        let waited = started.elapsed();
+        writer.join().unwrap();
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+        assert!(waited < REPLY_GRACE, "{waited:?}");
+        assert!(!path.exists());
+
+        // With nothing in flight, dropping does not wait.
+        let (server, _commands) = ControlServer::bind(&path).unwrap();
+        let started = std::time::Instant::now();
+        drop(server);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
