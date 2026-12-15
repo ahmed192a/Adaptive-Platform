@@ -28,8 +28,6 @@
 
 # Executables
 *.exe
-!Manifest_Builder.exe
-!Service_Generator.exe
 *.out
 *.app
 
@@ -84,3 +82,8 @@ build-ci/
 
 # Rust
 /target
+
+# Binaries and archives stay out of the repository
+*.jar
+*.deb
+*.zip
