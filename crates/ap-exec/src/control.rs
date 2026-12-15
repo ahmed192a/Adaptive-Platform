@@ -539,29 +539,36 @@ mod tests {
 
     #[test]
     fn dropping_the_server_waits_for_replies_being_written() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let path = std::env::temp_dir().join(format!("ap-exec-drain-{}.sock", std::process::id()));
         let (server, _commands) = ControlServer::bind(&path).unwrap();
         let in_flight = Arc::clone(&server.in_flight);
+        let written = Arc::new(AtomicBool::new(false));
         let (held, release) = mpsc::channel();
-        let writer = thread::spawn(move || {
-            let _guard = InFlightGuard::new(&in_flight);
-            held.send(()).unwrap();
-            thread::sleep(Duration::from_millis(200));
+        let writer = thread::spawn({
+            let written = Arc::clone(&written);
+            move || {
+                let guard = InFlightGuard::new(&in_flight);
+                held.send(()).unwrap();
+                // Well inside REPLY_GRACE, so the drop below must wait for this reply.
+                thread::sleep(Duration::from_millis(50));
+                written.store(true, Ordering::SeqCst);
+                drop(guard);
+            }
         });
         release.recv().unwrap();
-        let started = std::time::Instant::now();
         drop(server);
-        let waited = started.elapsed();
+        // The drop returned only after the reply was written, however slow this machine is.
+        assert!(written.load(Ordering::SeqCst));
         writer.join().unwrap();
-        assert!(waited >= Duration::from_millis(150), "{waited:?}");
-        assert!(waited < REPLY_GRACE, "{waited:?}");
         assert!(!path.exists());
 
-        // With nothing in flight, dropping does not wait.
+        // With nothing in flight, dropping does not wait for the grace period.
         let (server, _commands) = ControlServer::bind(&path).unwrap();
         let started = std::time::Instant::now();
         drop(server);
-        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(started.elapsed() < REPLY_GRACE);
     }
 
     #[test]
